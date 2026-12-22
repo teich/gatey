@@ -19,7 +19,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "Creating a consistent backup on $prod_host…"
+echo "Creating a consistent backup on ${prod_host}…"
 ssh "$prod_host" "sqlite3 /var/lib/gatey/gatey.sqlite \".backup '$remote_backup'\""
 scp "$prod_host:$remote_backup" "$local_backup"
 
