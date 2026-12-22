@@ -1,6 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
-import { NavLink, Outlet } from "react-router-dom";
-import { DoorOpen, KeyRound, MoreHorizontal } from "lucide-react";
+import { Outlet, useLocation } from "react-router-dom";
 import { apiFetch, useGateyEvents } from "../api/client";
 import type { GateCodeWithUsage } from "../api/generated/GateCodeWithUsage";
 import type { GateCodesResponse } from "../api/generated/GateCodesResponse";
@@ -10,11 +9,16 @@ import type { GateyEvent } from "../api/generated/GateyEvent";
 import type { PartyModeResponse } from "../api/generated/PartyModeResponse";
 import type { PartyModeView } from "../api/generated/PartyModeView";
 import { useAuth } from "../auth/AuthContext";
+import { Screen, useShellChrome } from "../ui/kit";
 
 type ResidentContextValue = {
   gateState: GateState;
   gateOpening: boolean;
   gateError: string;
+  /** When this client last heard the gate's state from the server. */
+  gateCheckedAt: number | null;
+  /** When this client last opened the gate, if it did. */
+  openedByMeAt: number | null;
   openGate: () => Promise<void>;
   refreshGate: () => Promise<void>;
   party: PartyModeView | null;
@@ -41,6 +45,8 @@ export function ResidentLayout() {
   const [gateState, setGateState] = useState<GateState>("unknown");
   const [gateOpening, setGateOpening] = useState(false);
   const [gateError, setGateError] = useState("");
+  const [gateCheckedAt, setGateCheckedAt] = useState<number | null>(null);
+  const [openedByMeAt, setOpenedByMeAt] = useState<number | null>(null);
   const [party, setParty] = useState<PartyModeView | null>(null);
   const [partyCanEnd, setPartyCanEnd] = useState(false);
   const [partyError, setPartyError] = useState("");
@@ -57,6 +63,7 @@ export function ResidentLayout() {
     try {
       const status = await apiFetch<GateStatus>("/api/gate");
       setGateState(status.state);
+      setGateCheckedAt(Date.now());
       setGateError("");
     } catch (err) {
       setGateError(err instanceof Error ? err.message : "Gate status is unavailable.");
@@ -98,6 +105,7 @@ export function ResidentLayout() {
   useGateyEvents(Boolean(householdId), (ev: GateyEvent) => {
     if (ev.type === "gate_status") {
       setGateState(ev.status.state);
+      setGateCheckedAt(Date.now());
       setGateError("");
     } else if (ev.type === "party_mode") {
       setParty(ev.party);
@@ -135,6 +143,8 @@ export function ResidentLayout() {
     try {
       const status = await apiFetch<GateStatus>("/api/gate", { method: "POST" });
       setGateState(status.state);
+      setGateCheckedAt(Date.now());
+      setOpenedByMeAt(Date.now());
     } catch (err) {
       setGateError(err instanceof Error ? err.message : "Gate could not be opened. Try again.");
     } finally {
@@ -142,10 +152,9 @@ export function ResidentLayout() {
     }
   }, [gateOpening, gateState]);
 
-  const tabClass = ({ isActive }: { isActive: boolean }) =>
-    `flex flex-1 flex-col items-center gap-1 py-2.5 text-xs font-medium transition ${
-      isActive ? "text-slate-900" : "text-slate-500 hover:text-slate-700"
-    }`;
+  // The whole screen changes colour while the gate is not closed, on the gate screen only.
+  const onGateScreen = useLocation().pathname === "/";
+  useShellChrome(onGateScreen && (gateState === "open" || gateState === "opening"));
 
   return (
     <ResidentContext.Provider
@@ -153,6 +162,8 @@ export function ResidentLayout() {
         gateState,
         gateOpening,
         gateError,
+        gateCheckedAt,
+        openedByMeAt,
         openGate,
         refreshGate,
         party,
@@ -166,41 +177,9 @@ export function ResidentLayout() {
         now,
       }}
     >
-      <div className="mx-auto flex min-h-dvh max-w-lg flex-col bg-slate-50 pb-20">
-        <header className="sticky top-0 z-20 flex items-center gap-3 border-b border-slate-200 bg-white/95 px-4 py-3 backdrop-blur">
-          <img src="/gatey-icon-192.png" alt="" className="size-10 rounded-xl" />
-          <div className="min-w-0">
-            <p className="text-xs font-semibold tracking-wide text-slate-500 uppercase">
-              {me?.siteName || "Gatey"}
-            </p>
-            <h1 className="truncate text-lg font-semibold text-slate-900">{me?.user.householdName}</h1>
-          </div>
-        </header>
-
-        <main className="flex-1 p-4">
-          <Outlet />
-        </main>
-
-        <nav
-          aria-label="Primary navigation"
-          className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 pb-[env(safe-area-inset-bottom)] backdrop-blur"
-        >
-          <div className="mx-auto flex max-w-lg">
-            <NavLink to="/" end className={tabClass}>
-              <DoorOpen className="size-5" />
-              Gate
-            </NavLink>
-            <NavLink to="/codes" className={tabClass}>
-              <KeyRound className="size-5" />
-              Codes
-            </NavLink>
-            <NavLink to="/more" className={tabClass}>
-              <MoreHorizontal className="size-5" />
-              More
-            </NavLink>
-          </div>
-        </nav>
-      </div>
+      <Screen>
+        <Outlet />
+      </Screen>
     </ResidentContext.Provider>
   );
 }

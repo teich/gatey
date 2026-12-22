@@ -1,5 +1,178 @@
 @import "tailwindcss";
+@import "@fontsource/michroma/latin-400.css";
+@import "@fontsource-variable/instrument-sans/wght.css";
 
+/*
+ * Resident theme. Every colour is a CSS variable so one set of components
+ * serves three looks: light, dark (follows the phone), and "gate open",
+ * which repaints the whole screen while the gate is not closed.
+ * The admin console does not use these; it keeps its own slate classes.
+ */
+@theme inline {
+  --color-ground: var(--ground);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-action: var(--action);
+  --color-slot: var(--slot);
+  --color-slot-ink: var(--slot-ink);
+  --color-chip: var(--chip);
+  --color-chip-ink: var(--chip-ink);
+  --color-field: var(--field);
+  --color-field-line: var(--field-line);
+  --color-primary: var(--primary);
+  --color-primary-ink: var(--primary-ink);
+  --color-danger: var(--danger);
+  --color-sheet: var(--sheet);
+  --font-display: "Michroma", "Arial Black", sans-serif;
+  --font-body: "Instrument Sans Variable", system-ui, sans-serif;
+}
+
+:root,
+.theme-base {
+  --ground: #f4f4f8;
+  --ink: #15122e;
+  --muted: #55526e;
+  --line: #d9d8e6;
+  --action: #5b2ee0;
+  --slot: #cfcedc;
+  --slot-ink: #3e3b57;
+  --scan: rgb(21 18 46 / 0.09);
+  --chip: #15122e;
+  --chip-ink: #ffffff;
+  --field: #ffffff;
+  --field-line: #b9b7cf;
+  --primary: #15122e;
+  --primary-ink: #ffffff;
+  --primary-glow: none;
+  --danger: #b3123f;
+  --sheet: #ffffff;
+  --grid-line: transparent;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root,
+  .theme-base {
+    --ground: #0c0a1c;
+    --ink: #eeecff;
+    --muted: #a9a6c8;
+    --line: #28254a;
+    --action: #5ce6ff;
+    --slot: #1a1730;
+    --slot-ink: #a9a6c8;
+    --scan: rgb(255 255 255 / 0.06);
+    --chip: #0c0a1c;
+    --chip-ink: #5ce6ff;
+    --field: #151230;
+    --field-line: #45417a;
+    --primary: #5ce6ff;
+    --primary-ink: #06222a;
+    --primary-glow: 0 0 30px rgb(92 230 255 / 0.45);
+    --danger: #ff8fab;
+    --sheet: #151230;
+    --grid-line: rgb(255 61 154 / 0.6);
+  }
+}
+
+/* Gate not closed: the screen itself says so. Same in light and dark. */
+:root[data-gate="open"] {
+  --ground: #ff3d9a;
+  --ink: #1f0413;
+  --muted: #1f0413;
+  --line: #d61c76;
+  --action: #1f0413;
+  --slot: #ec2c87;
+  --slot-ink: #1f0413;
+  --scan: rgb(31 4 19 / 0.13);
+  --chip: #1f0413;
+  --chip-ink: #ffffff;
+  --primary: #1f0413;
+  --primary-ink: #ffffff;
+  --primary-glow: none;
+  --danger: #1f0413;
+  --grid-line: transparent;
+}
+
+:root[data-shell="gatey"] {
+  background: var(--ground);
+  color-scheme: light dark;
+}
+
+.shell {
+  background: var(--ground);
+  color: var(--ink);
+  font-family: var(--font-body);
+  transition:
+    background-color 0.25s ease,
+    color 0.25s ease;
+}
+
+.theme-base {
+  color: var(--ink);
+}
+
+/* Code digits: wide, evenly spaced, never wrapped. */
+.pin {
+  font-family: var(--font-display);
+  letter-spacing: 0.1em;
+  white-space: nowrap;
+}
+
+/* Text actions are coloured; on the pink "open" ground they are ink, so underline them. */
+.action {
+  color: var(--action);
+  font-weight: 500;
+}
+:root[data-gate="open"] .action {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+:root[data-gate="open"] .theme-base .action {
+  text-decoration: none;
+}
+
+/* Camera tiles get faint scanlines, like a monitor. */
+.scanlines {
+  background: repeating-linear-gradient(to bottom, var(--scan) 0, var(--scan) 1px, transparent 1px, transparent 3px);
+}
+
+/* Dark mode only: a faint perspective grid in the empty space above the main button. */
+.retro-grid {
+  position: relative;
+  overflow: hidden;
+}
+.retro-grid::before {
+  content: "";
+  position: absolute;
+  left: -60%;
+  right: -60%;
+  top: 26px;
+  height: 320px;
+  transform-origin: 50% 0;
+  transform: perspective(240px) rotateX(64deg);
+  background-image:
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 44px 22px;
+}
+.retro-grid::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(to bottom, var(--ground) 18%, transparent 60%, var(--ground) 100%);
+}
+
+.primary-glow {
+  box-shadow: var(--primary-glow);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shell {
+    transition: none;
+  }
+}
+
+/* Admin console keeps the system font and its own digit style. */
 @layer base {
   body {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -9,4 +182,8 @@
 .pin-digits {
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.14em;
+}
+
+:root[data-gate="open"] .wordmark-bar {
+  background: var(--ink) !important;
 }

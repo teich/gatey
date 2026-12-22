@@ -1,28 +1,76 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { Camera, DoorOpen, PartyPopper, Phone, RefreshCw, X } from "lucide-react";
+import { ChevronRight, RefreshCw, X } from "lucide-react";
 import { apiFetch } from "../api/client";
 import type { PartyModeResponse } from "../api/generated/PartyModeResponse";
 import { useAuth } from "../auth/AuthContext";
-import {
-  countdownText,
-  dateFromTimeInput,
-  endOfDay,
-  formatDateTime,
-  formatPhoneNumber,
-  spacedPin,
-  timeInputValue,
-} from "../lib/datetime";
+import { dateFromTimeInput, endOfDay, timeInputValue } from "../lib/datetime";
+import { BottomBar, Choice, Field, Note, PillButton, Sheet, Wordmark } from "../ui/kit";
+import { classifyTemp, clock } from "./format";
 import { useResident } from "./ResidentLayout";
+
+type Camera = "person" | "road";
+const CAMERAS: { id: Camera; label: string }[] = [
+  { id: "person", label: "Call box" },
+  { id: "road", label: "Road" },
+];
+
+const rowClass = "flex h-[58px] w-full items-center justify-between border-t border-line text-left text-[17px] font-medium";
+
+function RowValue({ children }: { children: ReactNode }) {
+  return (
+    <span className="flex items-center gap-2 font-normal text-muted">
+      {children}
+      <ChevronRight aria-hidden="true" className="size-[18px] text-action" />
+    </span>
+  );
+}
+
+function CameraTile({ camera, label, tick, onOpen }: { camera: Camera; label: string; tick: number; onOpen: () => void }) {
+  const src = `/api/cameras/${camera}/snapshot?t=${tick}`;
+  const [failedSrc, setFailedSrc] = useState("");
+  const failed = failedSrc === src;
+  return (
+    <button
+      type="button"
+      onClick={onOpen}
+      aria-label={`Enlarge ${label} camera`}
+      className="relative h-[124px] overflow-hidden rounded-lg bg-slot text-[12px] text-slot-ink"
+    >
+      {failed ? (
+        <span className="flex size-full items-center justify-center">No image</span>
+      ) : (
+        <img src={src} alt="" onError={() => setFailedSrc(src)} className="size-full object-cover" />
+      )}
+      <span aria-hidden="true" className="scanlines pointer-events-none absolute inset-0" />
+      <span className="absolute bottom-2 left-2 rounded-[3px] bg-chip px-[7px] py-1 font-display text-[9px] leading-none tracking-[0.12em] text-chip-ink uppercase">
+        {label}
+      </span>
+    </button>
+  );
+}
 
 export function GatePage() {
   const { me } = useAuth();
   const tz = me?.timeZone || "America/Los_Angeles";
-  const { gateState, gateOpening, gateError, openGate, party, partyCanEnd, partyError, refreshParty, codes, now } =
-    useResident();
+  const {
+    gateState,
+    gateOpening,
+    gateError,
+    gateCheckedAt,
+    openedByMeAt,
+    openGate,
+    party,
+    partyCanEnd,
+    partyError,
+    refreshParty,
+    codes,
+    now,
+  } = useResident();
 
   const [camTick, setCamTick] = useState(() => Date.now());
-  const [expandedCam, setExpandedCam] = useState<"person" | "road" | null>(null);
+  const [expandedCam, setExpandedCam] = useState<Camera | null>(null);
+  const [copied, setCopied] = useState(false);
   const [partyOpen, setPartyOpen] = useState(false);
   const [startChoice, setStartChoice] = useState<"now" | "later">("now");
   const [startTime, setStartTime] = useState("");
@@ -38,7 +86,7 @@ export function GatePage() {
     return () => window.clearInterval(timer);
   }, [me?.camerasConfigured]);
 
-  const openPartyDialog = useCallback(() => {
+  const openPartySheet = useCallback(() => {
     const soon = new Date(Date.now() + 30 * 60_000);
     const nextHalf = Math.ceil(Date.now() / (30 * 60_000)) * 30 * 60_000;
     const candidate = new Date(nextHalf + 3 * 3_600_000);
@@ -49,17 +97,19 @@ export function GatePage() {
     setPartyFormError("");
     setPartyOpen(true);
   }, [tz]);
+  const closePartySheet = useCallback(() => setPartyOpen(false), []);
+  const closeCamera = useCallback(() => setExpandedCam(null), []);
 
   async function saveParty(e: FormEvent) {
     e.preventDefault();
     const startsAt = startChoice === "now" ? new Date() : dateFromTimeInput(startTime, tz);
     const endsAt = dateFromTimeInput(endTime, tz);
     if (startChoice === "later" && startsAt <= new Date()) {
-      setPartyFormError("Choose a start time later today.");
+      setPartyFormError("Start time must be later today.");
       return;
     }
     if (endsAt <= startsAt) {
-      setPartyFormError("The closing time must be after the starting time.");
+      setPartyFormError("Closing time must be after the start.");
       return;
     }
     setPartySubmitting(true);
@@ -80,259 +130,208 @@ export function GatePage() {
 
   async function endParty() {
     setPartySubmitting(true);
+    setPartyFormError("");
     try {
       await apiFetch<PartyModeResponse>("/api/party-mode", { method: "DELETE" });
       await refreshParty();
+      setPartyOpen(false);
+    } catch (err) {
+      setPartyFormError(err instanceof Error ? err.message : "Could not end party mode.");
     } finally {
       setPartySubmitting(false);
     }
   }
 
-  const homeCode = codes.find((c) => c.kind === "home" && !c.disabledAt);
-  const activeGuests = codes.filter((c) => {
-    if (c.kind !== "temporary" || c.disabledAt) return false;
-    const s = new Date(c.startsAt).getTime();
-    const e = c.endsAt ? new Date(c.endsAt).getTime() : Infinity;
-    return s <= now && e >= now;
-  });
+  async function copyHomeCode(pin: string) {
+    try {
+      await navigator.clipboard.writeText(pin);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // Clipboard can be refused; the digits are on screen either way.
+    }
+  }
 
-  const statusMeta: Record<typeof gateState, { label: string; dot: string; buttonLabel: string }> = {
-    closed: { label: "Gate is closed", dot: "bg-emerald-500", buttonLabel: "Open Gate" },
-    opening: { label: "Gate is opening…", dot: "bg-amber-500 animate-pulse", buttonLabel: "Opening…" },
-    open: { label: "Gate is open", dot: "bg-sky-500", buttonLabel: "Gate is Open" },
-    unknown: { label: "Checking gate status…", dot: "bg-slate-400", buttonLabel: "Open Gate" },
-  };
-  const sm = statusMeta[gateState];
+  const homeCode = codes.find((c) => c.kind === "home" && !c.disabledAt);
+  const activeGuests = codes.filter((c) => c.kind === "temporary" && classifyTemp(c, now) === "active").length;
+
+  const notClosed = gateState === "open" || gateState === "opening";
+  const heldOpen = notClosed && party?.state === "active";
+  const headline: [string, string] = heldOpen
+    ? ["Gate", "held open"]
+    : gateState === "open"
+      ? ["Gate", "open"]
+      : gateState === "opening"
+        ? ["Gate", "opening"]
+        : gateState === "closed"
+          ? ["Gate", "closed"]
+          : ["Checking", "gate"];
+
+  const openedRecently = notClosed && openedByMeAt !== null && now - openedByMeAt < 5 * 60_000;
+  const detail = heldOpen
+    ? `Party mode · ${party.householdName} · until ${clock(party.endsAt, tz)}`
+    : openedRecently
+      ? `Opened by you ${clock(openedByMeAt, tz)}`
+      : gateCheckedAt
+        ? `Checked ${clock(gateCheckedAt, tz)}`
+        : "";
+
+  const partyValue = !party ? "Off" : party.state === "active" ? `Until ${clock(party.endsAt, tz)}` : `From ${clock(party.startsAt, tz)}`;
 
   return (
-    <div className="space-y-4">
-      {/* Cameras */}
+    <>
+      <header className="flex h-11 items-center justify-between px-6">
+        <Wordmark />
+        <Link to="/settings" className="flex h-11 items-center pl-4 text-[15px] font-medium text-muted">
+          Settings
+        </Link>
+      </header>
+
+      <div className="flex flex-col gap-2 px-6 pt-3.5">
+        <h1 aria-live="polite" className="font-display text-[42px] leading-[48px] tracking-[-0.02em]">
+          {headline[0]}
+          <br />
+          {headline[1]}
+        </h1>
+        <p className="min-h-[22px] text-[15px] leading-[22px] text-muted">{detail}</p>
+        {gateError ? <Note tone="danger">{gateError}</Note> : null}
+      </div>
+
       {me?.camerasConfigured ? (
-        <section className="rounded-2xl border border-slate-200 bg-white p-3 shadow-xs">
-          <div className="mb-2 flex items-center justify-between">
-            <span className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-slate-500 uppercase">
-              <Camera className="size-3.5" /> Gate Cameras
-            </span>
-            <button
-              type="button"
-              onClick={() => setCamTick(Date.now())}
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100"
-            >
-              <RefreshCw className="size-3.5" /> Refresh
-            </button>
-          </div>
-          <div className="grid grid-cols-2 gap-2">
-            {(["person", "road"] as const).map((cam) => (
-              <button
-                key={cam}
-                type="button"
-                onClick={() => setExpandedCam(cam)}
-                className="group relative aspect-video overflow-hidden rounded-xl bg-slate-900"
-              >
-                <img
-                  src={`/api/cameras/${cam}/snapshot?t=${camTick}`}
-                  alt={`${cam} camera`}
-                  className="size-full object-cover transition group-hover:scale-[1.02]"
-                />
-                <span className="absolute bottom-1.5 left-1.5 rounded bg-black/65 px-1.5 py-0.5 text-[11px] font-medium text-white capitalize">
-                  {cam}
-                </span>
-              </button>
-            ))}
-          </div>
-        </section>
+        <div className="grid grid-cols-2 gap-2.5 px-6 pt-[22px]">
+          {CAMERAS.map((cam) => (
+            <CameraTile key={cam.id} camera={cam.id} label={cam.label} tick={camTick} onOpen={() => setExpandedCam(cam.id)} />
+          ))}
+        </div>
       ) : null}
 
-      {/* Primary Gate Control */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
-        <div className="flex items-center gap-2 text-sm font-medium text-slate-700">
-          <span className={`size-2.5 rounded-full ${sm.dot}`} />
-          <span>{sm.label}</span>
-        </div>
-        {gateError ? (
-          <p role="alert" className="mt-2 rounded-lg bg-red-50 px-3 py-2 text-xs text-red-700">
-            {gateError}
-          </p>
-        ) : null}
-        <button
-          type="button"
-          disabled={gateOpening || gateState !== "closed"}
-          onClick={() => void openGate()}
-          className="mt-4 flex w-full items-center justify-center gap-2 rounded-2xl bg-slate-900 px-5 py-4 text-base font-semibold text-white shadow-sm transition active:scale-[0.99] hover:bg-slate-800 disabled:bg-slate-300 disabled:text-slate-500"
-        >
-          <DoorOpen className="size-5" />
-          {gateOpening ? "Opening…" : sm.buttonLabel}
-        </button>
-
-        {me?.gatePhoneNumber ? (
-          <a
-            href={`tel:${me.gatePhoneNumber}`}
-            className="mt-3 flex items-center justify-center gap-2 rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <Phone className="size-4" />
-            Call to open: {formatPhoneNumber(me.gatePhoneNumber)}
-          </a>
-        ) : null}
-      </section>
-
-      {/* Party Mode */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <h2 className="flex items-center gap-1.5 text-sm font-semibold text-slate-900">
-              <PartyPopper className="size-4 text-amber-600" />
-              Party Mode
-            </h2>
-            {party ? (
-              <p className="mt-1 text-sm text-slate-600">
-                {party.state === "active"
-                  ? `Held open by ${party.householdName} · ${countdownText(party.endsAt, now)}`
-                  : `Scheduled by ${party.householdName} for ${formatDateTime(party.startsAt, { hour: "numeric", minute: "2-digit" }, tz)}–${formatDateTime(party.endsAt, { hour: "numeric", minute: "2-digit" }, tz)}`}
-              </p>
-            ) : (
-              <p className="mt-1 text-sm text-slate-500">Hold the gate open for guests today.</p>
-            )}
-          </div>
-          {party ? (
-            partyCanEnd ? (
-              <button
-                type="button"
-                disabled={partySubmitting}
-                onClick={() => void endParty()}
-                className="shrink-0 rounded-xl bg-red-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
-              >
-                {party.state === "scheduled" ? "Cancel" : "Close gate"}
-              </button>
-            ) : null
-          ) : (
-            <button
-              type="button"
-              onClick={openPartyDialog}
-              className="shrink-0 rounded-xl border border-slate-300 px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50"
-            >
-              Hold open
-            </button>
-          )}
-        </div>
-        {partyError ? <p className="mt-2 text-xs text-red-600">{partyError}</p> : null}
-      </section>
-
-      {/* Quick Codes Snapshot */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
-        <div className="flex items-center justify-between">
-          <div>
-            <p className="text-xs font-semibold tracking-wide text-slate-500 uppercase">Household Code</p>
-            <p className="pin-digits mt-1 text-2xl font-bold text-slate-900">
-              {homeCode ? spacedPin(homeCode.pin) : "Not set"}
-            </p>
-            <p className="mt-1 text-xs text-slate-500">
-              {activeGuests.length} active guest {activeGuests.length === 1 ? "code" : "codes"}
-            </p>
-          </div>
-          <Link
-            to="/codes"
-            className="rounded-xl bg-slate-100 px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-200"
-          >
-            Manage codes
+      <div className="mx-6 mt-5 flex flex-col border-b border-line">
+        {homeCode ? (
+          <button type="button" onClick={() => void copyHomeCode(homeCode.pin)} className={rowClass}>
+            <span>House code</span>
+            <span className="flex items-center gap-3.5">
+              <span className="pin text-[20px]">{homeCode.pin}</span>
+              <span className="action w-[52px] text-right text-[15px]" aria-live="polite">
+                {copied ? "Copied" : "Copy"}
+              </span>
+            </span>
+          </button>
+        ) : (
+          <Link to="/codes" className={rowClass}>
+            <span>House code</span>
+            <RowValue>Not set</RowValue>
           </Link>
+        )}
+        <Link to="/codes" className={rowClass}>
+          <span>Guest codes</span>
+          <RowValue>{activeGuests} active</RowValue>
+        </Link>
+        <button type="button" onClick={openPartySheet} className={rowClass}>
+          <span>Party mode</span>
+          <RowValue>{partyValue}</RowValue>
+        </button>
+      </div>
+      {partyError ? (
+        <div className="px-6 pt-2">
+          <Note tone="danger">{partyError}</Note>
         </div>
-      </section>
+      ) : null}
 
-      {/* Expanded Camera Modal */}
+      <div aria-hidden="true" className="retro-grid mt-2.5 min-h-6 grow" />
+
+      <BottomBar>
+        {heldOpen && partyCanEnd ? (
+          <PillButton disabled={partySubmitting} onClick={() => void endParty()}>
+            {partySubmitting ? "Closing…" : "End party mode"}
+          </PillButton>
+        ) : notClosed ? (
+          <PillButton look="outline" disabled>
+            {gateState === "opening" ? "Gate opening" : "Gate is open"}
+          </PillButton>
+        ) : (
+          <PillButton disabled={gateOpening || gateState !== "closed"} onClick={() => void openGate()}>
+            {gateOpening ? "Opening…" : "Open gate"}
+          </PillButton>
+        )}
+      </BottomBar>
+
       {expandedCam ? (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
-          onClick={() => setExpandedCam(null)}
-        >
-          <div className="relative w-full max-w-2xl" onClick={(e) => e.stopPropagation()}>
-            <button
-              type="button"
-              aria-label="Close camera"
-              onClick={() => setExpandedCam(null)}
-              className="absolute -top-10 right-0 rounded-full bg-white/15 p-2 text-white hover:bg-white/25"
-            >
-              <X className="size-5" />
-            </button>
+        <div className="fixed inset-0 z-50 flex flex-col bg-black text-white" onClick={closeCamera}>
+          <div
+            className="flex items-center justify-between px-4 pt-[max(env(safe-area-inset-top),12px)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <span className="font-display text-[13px] tracking-[0.14em] uppercase">
+              {CAMERAS.find((c) => c.id === expandedCam)?.label}
+            </span>
+            <div className="flex">
+              <button type="button" aria-label="Refresh camera" onClick={() => setCamTick(Date.now())} className="flex size-11 items-center justify-center">
+                <RefreshCw aria-hidden="true" className="size-5" />
+              </button>
+              <button type="button" aria-label="Close camera" onClick={closeCamera} className="flex size-11 items-center justify-center">
+                <X aria-hidden="true" className="size-[22px]" />
+              </button>
+            </div>
+          </div>
+          <div className="flex grow items-center justify-center p-2">
             <img
               src={`/api/cameras/${expandedCam}/snapshot?t=${camTick}`}
-              alt={`${expandedCam} camera`}
-              className="w-full rounded-xl bg-black"
+              alt={`${CAMERAS.find((c) => c.id === expandedCam)?.label} camera`}
+              onClick={(e) => e.stopPropagation()}
+              className="max-h-full max-w-full rounded-lg"
             />
           </div>
         </div>
       ) : null}
 
-      {/* Party Mode Modal */}
       {partyOpen ? (
-        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-4 sm:items-center">
-          <form
-            onSubmit={saveParty}
-            className="w-full max-w-md rounded-2xl bg-white p-5 shadow-xl"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-lg font-semibold text-slate-900">Hold gate open</h3>
-              <button type="button" onClick={() => setPartyOpen(false)} className="text-slate-400 hover:text-slate-600">
-                <X className="size-5" />
-              </button>
-            </div>
-            <div className="mt-4 flex gap-2">
-              {(["now", "later"] as const).map((choice) => (
-                <button
-                  key={choice}
-                  type="button"
-                  onClick={() => setStartChoice(choice)}
-                  className={`flex-1 rounded-xl border px-3 py-2 text-sm font-medium ${
-                    startChoice === choice
-                      ? "border-slate-900 bg-slate-900 text-white"
-                      : "border-slate-200 text-slate-700"
-                  }`}
-                >
-                  {choice === "now" ? "Start now" : "Later today"}
-                </button>
-              ))}
-            </div>
-            {startChoice === "later" ? (
-              <div className="mt-3">
-                <label className="block text-xs font-medium text-slate-600">Start time</label>
-                <input
-                  type="time"
-                  required
-                  value={startTime}
-                  onChange={(e) => setStartTime(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
+        <Sheet title="Party mode" onClose={closePartySheet}>
+          {party ? (
+            <>
+              <div className="flex flex-col gap-1">
+                <p className="text-[17px] font-medium">
+                  {party.state === "active"
+                    ? `On until ${clock(party.endsAt, tz)}`
+                    : `${clock(party.startsAt, tz)} to ${clock(party.endsAt, tz)} today`}
+                </p>
+                <Note>
+                  Set by {party.householdName}. {party.state === "active" ? "The gate is held open." : "The gate will be held open."}
+                </Note>
+              </div>
+              {partyFormError ? <Note tone="danger">{partyFormError}</Note> : null}
+              {partyCanEnd ? (
+                <PillButton size="md" disabled={partySubmitting} onClick={() => void endParty()}>
+                  {partySubmitting ? "Working…" : party.state === "active" ? "End now" : "Cancel party mode"}
+                </PillButton>
+              ) : null}
+            </>
+          ) : (
+            <form onSubmit={saveParty} className="flex flex-col gap-5">
+              <Note>Holds the gate open for guests. Today only.</Note>
+              <div role="radiogroup" aria-labelledby="party-starts-label" className="flex flex-col gap-2">
+                <span id="party-starts-label" className="text-[17px] font-semibold">
+                  Starts
+                </span>
+                <Choice name="party-start" label="Now" checked={startChoice === "now"} onChange={() => setStartChoice("now")} />
+                <Choice
+                  name="party-start"
+                  label="Later today"
+                  checked={startChoice === "later"}
+                  onChange={() => setStartChoice("later")}
                 />
               </div>
-            ) : null}
-            <div className="mt-3">
-              <label className="block text-xs font-medium text-slate-600">Close gate at</label>
-              <input
-                type="time"
-                required
-                value={endTime}
-                onChange={(e) => setEndTime(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2"
-              />
-            </div>
-            {partyFormError ? <p className="mt-3 text-sm text-red-600">{partyFormError}</p> : null}
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setPartyOpen(false)}
-                className="rounded-xl px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={partySubmitting}
-                className="rounded-xl bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-              >
-                {partySubmitting ? "Saving…" : "Enable party mode"}
-              </button>
-            </div>
-          </form>
-        </div>
+              {startChoice === "later" ? (
+                <Field label="Start time" type="time" required value={startTime} onChange={(e) => setStartTime(e.target.value)} />
+              ) : null}
+              <Field label="Closes at" type="time" required value={endTime} onChange={(e) => setEndTime(e.target.value)} />
+              {partyFormError ? <Note tone="danger">{partyFormError}</Note> : null}
+              <PillButton type="submit" size="md" disabled={partySubmitting}>
+                {partySubmitting ? "Saving…" : startChoice === "now" ? "Hold gate open" : "Schedule"}
+              </PillButton>
+            </form>
+          )}
+        </Sheet>
       ) : null}
-    </div>
+    </>
   );
 }

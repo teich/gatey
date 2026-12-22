@@ -1,16 +1,19 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
-import { ArrowLeft, Copy, Check } from "lucide-react";
 import { apiFetch } from "../api/client";
 import type { ShortcutConnectionView } from "../api/generated/ShortcutConnectionView";
 import type { ShortcutCreatedResponse } from "../api/generated/ShortcutCreatedResponse";
 import type { ShortcutStatusResponse } from "../api/generated/ShortcutStatusResponse";
+import { useAuth } from "../auth/AuthContext";
+import { formatDateTime } from "../lib/datetime";
+import { BackLink, Note, PillButton, TextAction } from "../ui/kit";
 
 export function ShortcutsPage() {
+  const { me } = useAuth();
+  const tz = me?.timeZone || "America/Los_Angeles";
   const [connection, setConnection] = useState<ShortcutConnectionView | null>(null);
   const [created, setCreated] = useState<ShortcutCreatedResponse | null>(null);
   const [pending, setPending] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"" | "url" | "header">("");
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -27,7 +30,7 @@ export function ShortcutsPage() {
       setCreated(res);
       setConnection(res.connection);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not create shortcut key.");
+      setError(err instanceof Error ? err.message : "Could not create the key.");
     } finally {
       setPending(false);
     }
@@ -41,92 +44,78 @@ export function ShortcutsPage() {
       setCreated(null);
       setConnection(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not disconnect shortcut.");
+      setError(err instanceof Error ? err.message : "Could not disconnect.");
     } finally {
       setPending(false);
     }
   }
 
-  async function copyHeader() {
-    if (!created) return;
-    await navigator.clipboard.writeText(`Bearer ${created.token}`);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 2000);
+  async function copy(kind: "url" | "header", text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(kind);
+      window.setTimeout(() => setCopied(""), 2000);
+    } catch {
+      setError("Could not copy. Select the text and copy it by hand.");
+    }
   }
 
   return (
-    <div className="space-y-4">
-      <Link to="/more" className="inline-flex items-center gap-1.5 text-sm font-medium text-slate-600 hover:text-slate-900">
-        <ArrowLeft className="size-4" /> Back
-      </Link>
-      <div>
-        <p className="text-xs font-semibold tracking-wide text-slate-500 uppercase">iPhone Automation</p>
-        <h2 className="mt-1 text-xl font-semibold text-slate-900">Open on arrival</h2>
-        <p className="mt-1 text-sm text-slate-600">
-          Let your iPhone open the gate when you arrive. Your location stays on your phone.
-        </p>
+    <>
+      <BackLink to="/settings">Settings</BackLink>
+      <div className="flex flex-col gap-2 px-6 pt-3.5">
+        <h1 className="font-display text-[30px] leading-[38px] tracking-[-0.02em]">
+          Open on
+          <br />
+          arrival
+        </h1>
+        <Note>An iPhone Shortcut opens the gate when you get home. Your location stays on your phone.</Note>
+        {error ? <Note tone="danger">{error}</Note> : null}
       </div>
 
-      {error ? (
-        <p role="alert" className="rounded-xl bg-red-50 px-3 py-2 text-sm text-red-700">
-          {error}
-        </p>
-      ) : null}
-
-      <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs space-y-3">
-        <h3 className="text-sm font-semibold text-slate-900">1. Create an access key</h3>
-        {connection ? (
-          <p className="text-xs text-slate-600">
-            Active key created {new Date(connection.createdAt).toLocaleDateString()}. Creating a replacement invalidates
-            the old key.
-          </p>
-        ) : null}
-        <button
-          type="button"
-          disabled={pending}
-          onClick={() => void createKey()}
-          className="rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-        >
-          {pending ? "Working…" : connection ? "Create replacement key" : "Create access key"}
-        </button>
-
-        {created ? (
-          <div className="space-y-2 rounded-xl bg-slate-50 p-3">
-            <p className="text-xs font-medium text-slate-600">POST URL</p>
-            <code className="block break-all rounded bg-white px-2 py-1 text-xs">{created.openUrl}</code>
-            <p className="text-xs font-medium text-slate-600">Authorization header value</p>
-            <div className="flex gap-2">
-              <input
-                readOnly
-                value={`Bearer ${created.token}`}
-                onFocus={(e) => e.currentTarget.select()}
-                className="flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs"
-              />
-              <button
-                type="button"
-                onClick={() => void copyHeader()}
-                className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white"
-              >
-                {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-                {copied ? "Copied" : "Copy"}
-              </button>
-            </div>
-          </div>
-        ) : null}
+      <section className="mx-6 mt-6 flex flex-col gap-3 border-t border-line pt-4">
+        <h2 className="text-[17px] font-semibold">Access key</h2>
+        <Note>
+          {connection
+            ? `Active since ${formatDateTime(connection.createdAt, { month: "short", day: "numeric", year: "numeric" }, tz)}. A new key replaces it.`
+            : "None yet. The Shortcut uses a key instead of your password."}
+        </Note>
+        <PillButton size="md" disabled={pending} onClick={() => void createKey()}>
+          {pending ? "Working…" : connection ? "Replace key" : "Create key"}
+        </PillButton>
       </section>
 
-      {connection ? (
-        <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
-          <button
-            type="button"
-            disabled={pending}
-            onClick={() => void disconnect()}
-            className="rounded-xl border border-red-200 px-4 py-2 text-sm font-medium text-red-700 hover:bg-red-50 disabled:opacity-50"
-          >
-            Disconnect shortcut access
-          </button>
+      {created ? (
+        <section className="mx-6 mt-6 flex flex-col gap-4 border-t border-line pt-4">
+          <Note>Shown once. Paste both into the Shortcut.</Note>
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center justify-between">
+              <h2 className="text-[17px] font-semibold">URL</h2>
+              <TextAction onClick={() => void copy("url", created.openUrl)}>{copied === "url" ? "Copied" : "Copy"}</TextAction>
+            </div>
+            <code className="rounded-[10px] border border-field-line bg-field px-4 py-3 text-[14px] break-all">{created.openUrl}</code>
+          </div>
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center justify-between">
+              <h2 className="text-[17px] font-semibold">Authorization header</h2>
+              <TextAction onClick={() => void copy("header", `Bearer ${created.token}`)}>
+                {copied === "header" ? "Copied" : "Copy"}
+              </TextAction>
+            </div>
+            <code className="rounded-[10px] border border-field-line bg-field px-4 py-3 text-[14px] break-all">
+              Bearer {created.token}
+            </code>
+          </div>
         </section>
       ) : null}
-    </div>
+
+      {connection ? (
+        <section className="mx-6 mt-6 flex flex-col items-start border-t border-line pt-2 pb-8">
+          <TextAction disabled={pending} onClick={() => void disconnect()} className="!text-danger">
+            Disconnect the Shortcut
+          </TextAction>
+        </section>
+      ) : null}
+    </>
   );
 }

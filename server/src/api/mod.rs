@@ -28,8 +28,8 @@ async fn manifest(
         "description": format!("Open {} and manage household access.", state.config.site_name),
         "start_url": "/",
         "display": "standalone",
-        "background_color": "#f6f7f9",
-        "theme_color": "#0f172a",
+        "background_color": "#f4f4f8",
+        "theme_color": "#f4f4f8",
         "icons": [
             { "src": "/gatey-icon-192.png", "sizes": "192x192", "type": "image/png" },
             { "src": "/gatey-icon-512.png", "sizes": "512x512", "type": "image/png" }

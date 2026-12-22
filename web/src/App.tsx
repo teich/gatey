@@ -10,13 +10,18 @@ import { NoHouseholdPage } from "./pages/NoHouseholdPage";
 import { SignInPage } from "./pages/SignInPage";
 import { CodesPage } from "./resident/CodesPage";
 import { GatePage } from "./resident/GatePage";
-import { MorePage } from "./resident/MorePage";
+import { NewCodePage } from "./resident/NewCodePage";
 import { ResidentLayout } from "./resident/ResidentLayout";
+import { SettingsPage } from "./resident/SettingsPage";
 import { ShortcutsPage } from "./resident/ShortcutsPage";
+
+function Loading() {
+  return <div className="p-8 text-center text-sm text-muted">Loading…</div>;
+}
 
 function RequireResident({ children }: { children: React.ReactNode }) {
   const { me, loading } = useAuth();
-  if (loading) return <div className="p-8 text-center text-sm text-slate-500">Loading…</div>;
+  if (loading) return <Loading />;
   if (!me) return <Navigate to="/sign-in" replace />;
   if (!me.user.householdId) return <Navigate to="/no-household" replace />;
   return <>{children}</>;
@@ -24,7 +29,7 @@ function RequireResident({ children }: { children: React.ReactNode }) {
 
 function RequireAdmin({ children }: { children: React.ReactNode }) {
   const { me, loading } = useAuth();
-  if (loading) return <div className="p-8 text-center text-sm text-slate-500">Loading…</div>;
+  if (loading) return <Loading />;
   if (!me) return <Navigate to="/sign-in" replace />;
   if (!me.user.isAdmin) return <Navigate to="/" replace />;
   return <>{children}</>;
@@ -48,7 +53,9 @@ export function App() {
           >
             <Route index element={<GatePage />} />
             <Route path="codes" element={<CodesPage />} />
-            <Route path="more" element={<MorePage />} />
+            <Route path="codes/new" element={<NewCodePage />} />
+            <Route path="settings" element={<SettingsPage />} />
+            <Route path="more" element={<Navigate to="/settings" replace />} />
             <Route path="shortcuts" element={<ShortcutsPage />} />
           </Route>
 

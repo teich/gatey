@@ -1,26 +1,76 @@
-import { useMemo, useState, type FormEvent } from "react";
-import { Check, ChevronDown, Copy, Plus, Share2, Trash2, X } from "lucide-react";
+import { useCallback, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { ChevronDown } from "lucide-react";
 import { apiFetch } from "../api/client";
 import type { GateCodeWithUsage } from "../api/generated/GateCodeWithUsage";
+import type { HouseholdPermanentCode } from "../api/generated/HouseholdPermanentCode";
 import { useAuth } from "../auth/AuthContext";
-import {
-  dateFromLocalInput,
-  dateTimeInputValue,
-  endOfDay,
-  formatDateTime,
-  spacedPin,
-} from "../lib/datetime";
+import { BackLink, BottomBar, Field, Note, PillButton, PillLink, Sheet, TextAction } from "../ui/kit";
+import { classifyTemp, codeDetail, untilText } from "./format";
 import { useResident } from "./ResidentLayout";
 
-type TempState = "active" | "upcoming" | "expired" | "cancelled";
-
-function classifyTemp(code: GateCodeWithUsage, nowMs: number): TempState {
-  // Single source of truth: server's `disabledAt` field (compile-time checked by ts-rs!)
-  if (code.disabledAt) return "cancelled";
-  if (new Date(code.startsAt).getTime() > nowMs) return "upcoming";
-  if (code.endsAt && new Date(code.endsAt).getTime() < nowMs) return "expired";
-  return "active";
+/** Text a resident sends to a guest. */
+export function shareText(siteName: string, label: string, pin: string, endsAt: string | null, tz: string, nowMs: number) {
+  const until = endsAt ? ` Works until ${untilText(endsAt, tz, nowMs)}.` : "";
+  return `${siteName} code for ${label}: ${pin}.${until}`;
 }
+
+export async function shareOrCopy(title: string, text: string) {
+  if (navigator.share) {
+    try {
+      await navigator.share({ title, text });
+      return "shared" as const;
+    } catch {
+      // Share sheet dismissed: fall through to copying.
+    }
+  }
+  await navigator.clipboard.writeText(text);
+  return "copied" as const;
+}
+
+function SectionHead({ title, note }: { title: string; note: string }) {
+  return (
+    <div className="flex items-baseline justify-between border-b border-line pb-2">
+      <h2 className="text-[17px] leading-6 font-semibold">{title}</h2>
+      <span className="text-[14px] text-muted">{note}</span>
+    </div>
+  );
+}
+
+function CodeRow({
+  label,
+  detail,
+  pin,
+  struck = false,
+  onClick,
+}: {
+  label: string;
+  detail: string;
+  pin: string;
+  struck?: boolean;
+  onClick?: () => void;
+}) {
+  const body: ReactNode = (
+    <>
+      <span className="flex min-w-0 flex-col gap-px">
+        <span className="truncate text-[17px] leading-[22px] font-medium">{label}</span>
+        <span className="truncate text-[14px] leading-[18px] text-muted">{detail}</span>
+      </span>
+      <span className={`pin pl-3 text-[19px] ${struck ? "text-muted line-through" : ""}`}>{pin}</span>
+    </>
+  );
+  const cls = "flex h-[58px] w-full items-center justify-between border-b border-line text-left";
+  return onClick ? (
+    <button type="button" onClick={onClick} className={cls}>
+      {body}
+    </button>
+  ) : (
+    <div className={cls}>{body}</div>
+  );
+}
+
+type Selected =
+  | { type: "managed"; code: GateCodeWithUsage }
+  | { type: "personal"; code: HouseholdPermanentCode };
 
 export function CodesPage() {
   const { me } = useAuth();
@@ -31,19 +81,12 @@ export function CodesPage() {
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [pastOpen, setPastOpen] = useState(false);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [selected, setSelected] = useState<Selected | null>(null);
+  const [confirmDisable, setConfirmDisable] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
 
-  // Create guest code dialog
-  const [guestOpen, setGuestOpen] = useState(false);
-  const [guestLabel, setGuestLabel] = useState("");
-  const [guestDuration, setGuestDuration] = useState<"today" | "week" | "custom">("today");
-  const [customStart, setCustomStart] = useState("");
-  const [customEnd, setCustomEnd] = useState("");
-  const [guestSubmitting, setGuestSubmitting] = useState(false);
-  const [guestError, setGuestError] = useState("");
-
-  // Permanent (home / ongoing) dialog
+  // House code / always-on code form
   const [permMode, setPermMode] = useState<"home" | "ongoing" | null>(null);
   const [permTargetId, setPermTargetId] = useState("");
   const [permLabel, setPermLabel] = useState("");
@@ -58,101 +101,62 @@ export function CodesPage() {
     return (me?.storedPermanentCodes || []).filter((c) => !managedPins.has(c.pin));
   }, [homeCode, me?.storedPermanentCodes, ongoingCodes]);
 
-  const grouped = useMemo(() => {
-    const active: GateCodeWithUsage[] = [];
-    const upcoming: GateCodeWithUsage[] = [];
+  const guests = useMemo(() => {
+    const current: GateCodeWithUsage[] = [];
     const past: GateCodeWithUsage[] = [];
     for (const code of codes.filter((c) => c.kind === "temporary")) {
       const st = classifyTemp(code, now);
-      if (st === "active") active.push(code);
-      else if (st === "upcoming") upcoming.push(code);
+      if (st === "active" || st === "upcoming") current.push(code);
       else past.push(code);
     }
-    return { active, upcoming, past };
+    return { current, past };
   }, [codes, now]);
 
-  async function copyPin(id: string, pin: string) {
-    await navigator.clipboard.writeText(pin);
+  const flashCopied = useCallback((id: string) => {
     setCopiedId(id);
     window.setTimeout(() => setCopiedId((cur) => (cur === id ? null : cur)), 2000);
-  }
+  }, []);
 
-  async function shareCode(code: GateCodeWithUsage) {
-    const endLabel = code.endsAt
-      ? `Works until ${formatDateTime(code.endsAt, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }, tz)}.`
-      : "";
-    const message = `${code.label}'s ${siteName} code is ${spacedPin(code.pin)}. ${endLabel}`.trim();
-    if (navigator.share) {
-      try {
-        await navigator.share({ title: `${siteName} code`, text: message });
-        return;
-      } catch {
-        // dismissed
-      }
+  async function copyPin(id: string, pin: string) {
+    try {
+      await navigator.clipboard.writeText(pin);
+      flashCopied(id);
+    } catch {
+      // Clipboard can be refused; the digits are on screen either way.
     }
-    await copyPin(code.id, message);
   }
 
-  async function disableCode(code: GateCodeWithUsage) {
-    if (!window.confirm(`Disable "${code.label}" (${spacedPin(code.pin)})? It will stop working immediately.`)) return;
-    setBusyId(code.id);
+  async function share(code: GateCodeWithUsage) {
+    try {
+      const result = await shareOrCopy(`${siteName} code`, shareText(siteName, code.label, code.pin, code.endsAt, tz, now));
+      if (result === "copied") flashCopied(`share:${code.id}`);
+    } catch {
+      setActionError("Could not share. Copy the digits instead.");
+    }
+  }
+
+  const closeSelected = useCallback(() => {
+    setSelected(null);
+    setConfirmDisable(false);
+    setActionError("");
+  }, []);
+
+  async function disableSelected() {
+    if (selected?.type !== "managed") return;
+    setBusy(true);
     setActionError("");
     try {
-      await apiFetch(`/api/gate-codes/${encodeURIComponent(code.id)}`, { method: "DELETE" });
+      await apiFetch(`/api/gate-codes/${encodeURIComponent(selected.code.id)}`, { method: "DELETE" });
       await refreshCodes();
+      closeSelected();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : "Could not disable code.");
+      setActionError(err instanceof Error ? err.message : "Could not turn off this code.");
     } finally {
-      setBusyId(null);
+      setBusy(false);
     }
   }
 
-  function openGuestModal() {
-    const cur = new Date();
-    setGuestLabel("");
-    setGuestDuration("today");
-    setCustomStart(dateTimeInputValue(cur, tz));
-    setCustomEnd(dateTimeInputValue(endOfDay(tz, cur), tz));
-    setGuestError("");
-    setGuestOpen(true);
-  }
-
-  async function submitGuest(e: FormEvent) {
-    e.preventDefault();
-    const cur = new Date();
-    let startsAt = cur;
-    let endsAt = endOfDay(tz, cur);
-    if (guestDuration === "week") endsAt = endOfDay(tz, cur, 6);
-    if (guestDuration === "custom") {
-      startsAt = dateFromLocalInput(customStart, tz);
-      endsAt = dateFromLocalInput(customEnd, tz);
-      if (Number.isNaN(startsAt.valueOf()) || Number.isNaN(endsAt.valueOf()) || endsAt <= startsAt) {
-        setGuestError("Choose a valid start and end time.");
-        return;
-      }
-    }
-    setGuestSubmitting(true);
-    setGuestError("");
-    try {
-      await apiFetch("/api/gate-codes", {
-        method: "POST",
-        body: JSON.stringify({
-          label: guestLabel.trim() || "Guest",
-          kind: "temporary",
-          startsAt: startsAt.toISOString(),
-          endsAt: endsAt.toISOString(),
-        }),
-      });
-      await refreshCodes();
-      setGuestOpen(false);
-    } catch (err) {
-      setGuestError(err instanceof Error ? err.message : "Could not create guest code.");
-    } finally {
-      setGuestSubmitting(false);
-    }
-  }
-
-  function openHomeModal() {
+  function openHomeForm() {
     setPermMode("home");
     setPermTargetId(homeCode?.id || "");
     setPermLabel(`${householdName} gate code`);
@@ -160,22 +164,23 @@ export function CodesPage() {
     setPermError("");
   }
 
-  function openOngoingModal() {
+  function openOngoingForm() {
     setPermMode("ongoing");
     setPermTargetId("");
     setPermLabel("");
     setPermPin("");
     setPermError("");
   }
+  const closePermForm = useCallback(() => setPermMode(null), []);
 
   async function submitPermanent(e: FormEvent) {
     e.preventDefault();
     if (!/^\d{4,6}$/.test(permPin.trim())) {
-      setPermError("Use a 4 to 6 digit gate code.");
+      setPermError("Use 4 to 6 digits.");
       return;
     }
     if (permMode === "ongoing" && !permLabel.trim()) {
-      setPermError("Enter a name for this code.");
+      setPermError("Name is required.");
       return;
     }
     setPermSubmitting(true);
@@ -199,388 +204,184 @@ export function CodesPage() {
       await refreshCodes();
       setPermMode(null);
     } catch (err) {
-      setPermError(err instanceof Error ? err.message : "Could not save gate code.");
+      setPermError(err instanceof Error ? err.message : "Could not save this code.");
     } finally {
       setPermSubmitting(false);
     }
   }
 
+  const sel = selected?.code;
+  const selManaged = selected?.type === "managed" ? selected.code : null;
+
   return (
-    <div className="space-y-5">
-      {codesError || actionError ? (
-        <p role="alert" className="rounded-xl bg-red-50 px-3 py-2 text-sm text-red-700">
-          {codesError || actionError}
-        </p>
+    <>
+      <BackLink to="/">Gate</BackLink>
+
+      <div className="flex flex-col gap-0.5 px-6 pt-2.5">
+        <div className="flex items-center justify-between">
+          <h2 className="text-[17px] leading-6 font-semibold">House code</h2>
+          <div className="flex gap-5">
+            {homeCode ? (
+              <TextAction onClick={() => void copyPin(homeCode.id, homeCode.pin)}>
+                {copiedId === homeCode.id ? "Copied" : "Copy"}
+              </TextAction>
+            ) : null}
+            <TextAction onClick={openHomeForm}>{homeCode ? "Change" : "Set"}</TextAction>
+          </div>
+        </div>
+        <h1 className={`pin text-[60px] leading-[66px] tracking-[0.06em] ${homeCode ? "" : "text-muted"}`}>
+          {homeCode ? homeCode.pin : "----"}
+        </h1>
+        <Note>{homeCode ? "Shared by everyone at your house" : "Not set yet"}</Note>
+      </div>
+
+      {codesError ? (
+        <div className="px-6 pt-4">
+          <Note tone="danger">{codesError}</Note>
+        </div>
       ) : null}
 
-      {/* Household home code */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs">
-        <div className="flex items-center justify-between">
-          <div>
-            <p className="text-xs font-semibold tracking-wide text-slate-500 uppercase">Home Code</p>
-            <p className="pin-digits mt-1 text-3xl font-bold text-slate-900">
-              {homeCode ? spacedPin(homeCode.pin) : "Not set"}
-            </p>
-            {homeCode ? (
-              <p className="mt-1 text-xs text-slate-500">
-                {homeCode.useCount} uses in {homeCode.usageWindowDays} days
-              </p>
-            ) : null}
-          </div>
-          <div className="flex gap-2">
-            {homeCode ? (
-              <button
-                type="button"
-                onClick={() => void copyPin(homeCode.id, homeCode.pin)}
-                className="rounded-xl border border-slate-200 p-2.5 text-slate-700 hover:bg-slate-50"
-                aria-label="Copy home code"
-              >
-                {copiedId === homeCode.id ? <Check className="size-4 text-emerald-600" /> : <Copy className="size-4" />}
-              </button>
-            ) : null}
-            <button
-              type="button"
-              onClick={openHomeModal}
-              className="rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
-            >
-              {homeCode ? "Change" : "Set code"}
-            </button>
-          </div>
-        </div>
+      <section className="mx-6 mt-[22px] flex flex-col">
+        <SectionHead title="Always on" note="No end date" />
+        {ongoingCodes.map((code) => (
+          <CodeRow
+            key={code.id}
+            label={code.label}
+            detail={codeDetail(code, tz, now)}
+            pin={code.pin}
+            onClick={() => setSelected({ type: "managed", code })}
+          />
+        ))}
+        {personalCodes.map((code) => (
+          <CodeRow
+            key={code.id}
+            label={code.label}
+            detail="Personal PIN"
+            pin={code.pin}
+            onClick={() => setSelected({ type: "personal", code })}
+          />
+        ))}
+        <TextAction onClick={openOngoingForm} className="self-start">
+          Add always-on code
+        </TextAction>
       </section>
 
-      {/* Guest Codes */}
-      <section className="space-y-2.5">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-slate-900">Guest Codes</h2>
-          <button
-            type="button"
-            onClick={openGuestModal}
-            className="inline-flex items-center gap-1 rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
-          >
-            <Plus className="size-3.5" /> New guest code
-          </button>
-        </div>
-
+      <section className="mx-6 mt-4 flex flex-col">
+        <SectionHead title="Guests" note="Expire by themselves" />
         {!codesReady ? (
-          <p className="text-sm text-slate-500">Loading codes…</p>
-        ) : grouped.active.length === 0 && grouped.upcoming.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-5 text-center text-sm text-slate-500">
-            No active guest codes. Create one for deliveries or visitors.
-          </div>
+          <p className="flex h-[58px] items-center border-b border-line text-[15px] text-muted">Loading…</p>
+        ) : guests.current.length === 0 ? (
+          <p className="flex h-[58px] items-center border-b border-line text-[15px] text-muted">None active</p>
         ) : (
-          <div className="space-y-2">
-            {[...grouped.active, ...grouped.upcoming].map((code) => {
-              const st = classifyTemp(code, now);
-              return (
-                <div
-                  key={code.id}
-                  className="flex items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-xs"
-                >
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="font-semibold text-slate-900">{code.label}</span>
-                      <span
-                        className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                          st === "active" ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"
-                        }`}
-                      >
-                        {st === "active" ? "Active" : "Upcoming"}
-                      </span>
-                    </div>
-                    <p className="pin-digits mt-1 text-2xl font-bold text-slate-900">{spacedPin(code.pin)}</p>
-                    <p className="mt-1 text-xs text-slate-500">
-                      {st === "upcoming"
-                        ? `Starts ${formatDateTime(code.startsAt, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }, tz)}`
-                        : code.endsAt
-                          ? `Ends ${formatDateTime(code.endsAt, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }, tz)}`
-                          : "Temporary"}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => void shareCode(code)}
-                      className="rounded-xl border border-slate-200 p-2 text-slate-700 hover:bg-slate-50"
-                      aria-label={`Share ${code.label}`}
-                    >
-                      <Share2 className="size-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void copyPin(code.id, code.pin)}
-                      className="rounded-xl border border-slate-200 p-2 text-slate-700 hover:bg-slate-50"
-                      aria-label={`Copy ${code.label}`}
-                    >
-                      {copiedId === code.id ? <Check className="size-4 text-emerald-600" /> : <Copy className="size-4" />}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busyId === code.id}
-                      onClick={() => void disableCode(code)}
-                      className="rounded-xl border border-red-200 p-2 text-red-600 hover:bg-red-50 disabled:opacity-50"
-                      aria-label={`Cancel ${code.label}`}
-                    >
-                      <Trash2 className="size-4" />
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+          guests.current.map((code) => (
+            <CodeRow
+              key={code.id}
+              label={code.label}
+              detail={codeDetail(code, tz, now)}
+              pin={code.pin}
+              onClick={() => setSelected({ type: "managed", code })}
+            />
+          ))
         )}
-
-        {grouped.past.length > 0 ? (
-          <div>
+        {guests.past.length > 0 ? (
+          <>
             <button
               type="button"
+              aria-expanded={pastOpen}
               onClick={() => setPastOpen((v) => !v)}
-              className="flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-slate-800"
+              className="flex h-11 items-center gap-1 self-start text-[15px] text-muted"
             >
-              <ChevronDown className={`size-4 transition ${pastOpen ? "rotate-180" : ""}`} />
-              Past & cancelled ({grouped.past.length})
+              Past and cancelled ({guests.past.length})
+              <ChevronDown aria-hidden="true" className={`size-[18px] transition ${pastOpen ? "rotate-180" : ""}`} />
             </button>
-            {pastOpen ? (
-              <div className="mt-2 space-y-2">
-                {grouped.past.map((code) => {
-                  const st = classifyTemp(code, now);
-                  return (
-                    <div
-                      key={code.id}
-                      className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-100/70 px-4 py-3 text-slate-500"
-                    >
-                      <div>
-                        <p className="text-sm font-medium text-slate-700">{code.label}</p>
-                        <p className="text-xs">
-                          {st === "cancelled"
-                            ? `Cancelled ${formatDateTime(code.disabledAt!, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }, tz)}`
-                            : `Ended ${code.endsAt ? formatDateTime(code.endsAt, { month: "short", day: "numeric" }, tz) : ""}`}
-                        </p>
-                      </div>
-                      <span className="pin-digits text-sm font-semibold line-through">{spacedPin(code.pin)}</span>
-                    </div>
-                  );
-                })}
-              </div>
-            ) : null}
-          </div>
+            {pastOpen
+              ? guests.past.map((code) => (
+                  <CodeRow key={code.id} label={code.label} detail={codeDetail(code, tz, now)} pin={code.pin} struck />
+                ))
+              : null}
+          </>
         ) : null}
       </section>
 
-      {/* Ongoing & Personal Codes */}
-      <section className="space-y-2.5">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-slate-900">Ongoing & Personal Codes</h2>
-          <button
-            type="button"
-            onClick={openOngoingModal}
-            className="inline-flex items-center gap-1 rounded-xl border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
-          >
-            <Plus className="size-3.5" /> Add ongoing
-          </button>
-        </div>
+      <div className="min-h-6 grow" />
 
-        <div className="space-y-2">
-          {ongoingCodes.map((code) => (
-            <div
-              key={code.id}
-              className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white p-4 shadow-xs"
-            >
-              <div>
-                <p className="font-semibold text-slate-900">{code.label}</p>
-                <p className="pin-digits mt-0.5 text-xl font-bold text-slate-900">{spacedPin(code.pin)}</p>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  {code.useCount} uses in {code.usageWindowDays} days
-                </p>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => void copyPin(code.id, code.pin)}
-                  className="rounded-xl border border-slate-200 p-2 text-slate-700 hover:bg-slate-50"
-                >
-                  {copiedId === code.id ? <Check className="size-4 text-emerald-600" /> : <Copy className="size-4" />}
-                </button>
-                <button
-                  type="button"
-                  disabled={busyId === code.id}
-                  onClick={() => void disableCode(code)}
-                  className="rounded-xl border border-red-200 p-2 text-red-600 hover:bg-red-50 disabled:opacity-50"
-                >
-                  <Trash2 className="size-4" />
-                </button>
-              </div>
-            </div>
-          ))}
-          {personalCodes.map((code) => (
-            <div
-              key={code.id}
-              className="flex items-center justify-between rounded-2xl border border-slate-200 bg-white p-4 shadow-xs"
-            >
-              <div>
-                <p className="font-semibold text-slate-900">{code.label}</p>
-                <p className="pin-digits mt-0.5 text-xl font-bold text-slate-900">{spacedPin(code.pin)}</p>
-                <p className="mt-0.5 text-xs text-slate-500">Personal resident PIN</p>
-              </div>
-              <button
-                type="button"
-                onClick={() => void copyPin(code.id, code.pin)}
-                className="rounded-xl border border-slate-200 p-2 text-slate-700 hover:bg-slate-50"
-              >
-                {copiedId === code.id ? <Check className="size-4 text-emerald-600" /> : <Copy className="size-4" />}
-              </button>
-            </div>
-          ))}
-        </div>
-      </section>
+      <BottomBar>
+        <PillLink to="/codes/new" size="md">
+          New guest code
+        </PillLink>
+      </BottomBar>
 
-      {/* Create Guest Code Modal */}
-      {guestOpen ? (
-        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-4 sm:items-center">
-          <form onSubmit={submitGuest} className="w-full max-w-md rounded-2xl bg-white p-5 shadow-xl">
-            <div className="flex items-center justify-between">
-              <h3 className="text-lg font-semibold text-slate-900">New guest code</h3>
-              <button type="button" onClick={() => setGuestOpen(false)} className="text-slate-400">
-                <X className="size-5" />
-              </button>
+      {sel ? (
+        <Sheet title={sel.label} onClose={closeSelected}>
+          <div className="flex flex-col gap-1">
+            <p className="pin text-[44px] leading-[52px] tracking-[0.06em]">{sel.pin}</p>
+            <Note>{selManaged ? codeDetail(selManaged, tz, now) : "Personal PIN. An administrator manages it."}</Note>
+          </div>
+          {actionError ? <Note tone="danger">{actionError}</Note> : null}
+          {confirmDisable && selManaged ? (
+            <div className="flex flex-col gap-3">
+              <p className="text-[17px] font-medium">Turn off {sel.pin}? It stops working right away.</p>
+              <PillButton size="md" disabled={busy} onClick={() => void disableSelected()}>
+                {busy ? "Turning off…" : "Turn off"}
+              </PillButton>
+              <PillButton size="md" look="outline" disabled={busy} onClick={() => setConfirmDisable(false)}>
+                Keep
+              </PillButton>
             </div>
-            <div className="mt-4 space-y-3">
-              <div>
-                <label className="block text-xs font-medium text-slate-600">Who is this for?</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="Plumber, Friend, Delivery"
-                  value={guestLabel}
-                  onChange={(e) => setGuestLabel(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                />
-              </div>
-              <div className="flex gap-2">
-                {(
-                  [
-                    ["today", "Rest of today"],
-                    ["week", "7 days"],
-                    ["custom", "Custom"],
-                  ] as const
-                ).map(([val, text]) => (
-                  <button
-                    key={val}
-                    type="button"
-                    onClick={() => setGuestDuration(val)}
-                    className={`flex-1 rounded-xl border px-2 py-2 text-xs font-medium ${
-                      guestDuration === val ? "border-slate-900 bg-slate-900 text-white" : "border-slate-200 text-slate-700"
-                    }`}
-                  >
-                    {text}
-                  </button>
-                ))}
-              </div>
-              {guestDuration === "custom" ? (
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600">Starts</label>
-                    <input
-                      type="datetime-local"
-                      required
-                      value={customStart}
-                      onChange={(e) => setCustomStart(e.target.value)}
-                      className="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-600">Ends</label>
-                    <input
-                      type="datetime-local"
-                      required
-                      value={customEnd}
-                      onChange={(e) => setCustomEnd(e.target.value)}
-                      className="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
-                    />
-                  </div>
-                </div>
+          ) : (
+            <div className="flex flex-col gap-3">
+              {selManaged ? (
+                <PillButton size="md" onClick={() => void share(selManaged)}>
+                  {copiedId === `share:${sel.id}` ? "Copied message" : "Share"}
+                </PillButton>
               ) : null}
-              {guestError ? <p className="text-sm text-red-600">{guestError}</p> : null}
+              <PillButton size="md" look="outline" onClick={() => void copyPin(sel.id, sel.pin)}>
+                {copiedId === sel.id ? "Copied" : "Copy digits"}
+              </PillButton>
+              {selManaged ? (
+                <TextAction onClick={() => setConfirmDisable(true)} className="self-center !text-danger">
+                  Turn off this code
+                </TextAction>
+              ) : null}
             </div>
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setGuestOpen(false)}
-                className="rounded-xl px-4 py-2 text-sm text-slate-600 hover:bg-slate-100"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={guestSubmitting}
-                className="rounded-xl bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-              >
-                {guestSubmitting ? "Creating…" : "Create code"}
-              </button>
-            </div>
-          </form>
-        </div>
+          )}
+        </Sheet>
       ) : null}
 
-      {/* Home / Ongoing Code Modal */}
       {permMode ? (
-        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-4 sm:items-center">
-          <form onSubmit={submitPermanent} className="w-full max-w-md rounded-2xl bg-white p-5 shadow-xl">
-            <div className="flex items-center justify-between">
-              <h3 className="text-lg font-semibold text-slate-900">
-                {permMode === "home" ? "Household gate code" : "Add ongoing code"}
-              </h3>
-              <button type="button" onClick={() => setPermMode(null)} className="text-slate-400">
-                <X className="size-5" />
-              </button>
-            </div>
-            <div className="mt-4 space-y-3">
-              {permMode === "ongoing" ? (
-                <div>
-                  <label className="block text-xs font-medium text-slate-600">Name</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Gardener, Cleaner"
-                    value={permLabel}
-                    onChange={(e) => setPermLabel(e.target.value)}
-                    className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                  />
-                </div>
-              ) : null}
-              <div>
-                <label className="block text-xs font-medium text-slate-600">4 to 6 digit PIN</label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  pattern="\d{4,6}"
-                  required
-                  value={permPin}
-                  onChange={(e) => setPermPin(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                  className="pin-digits mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-lg font-semibold"
-                />
-              </div>
-              {permError ? <p className="text-sm text-red-600">{permError}</p> : null}
-            </div>
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setPermMode(null)}
-                className="rounded-xl px-4 py-2 text-sm text-slate-600 hover:bg-slate-100"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={permSubmitting}
-                className="rounded-xl bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-              >
-                {permSubmitting ? "Saving…" : "Save code"}
-              </button>
-            </div>
+        <Sheet title={permMode === "home" ? "House code" : "Always-on code"} onClose={closePermForm}>
+          <form onSubmit={submitPermanent} className="flex flex-col gap-5">
+            {permMode === "ongoing" ? (
+              <Field
+                label="Name"
+                type="text"
+                required
+                placeholder="Gardener, cleaner"
+                value={permLabel}
+                onChange={(e) => setPermLabel(e.target.value)}
+              />
+            ) : (
+              <Note>Everyone at your house uses this at the keypad.</Note>
+            )}
+            <Field
+              label="Digits"
+              hint="4 to 6"
+              type="text"
+              inputMode="numeric"
+              autoComplete="off"
+              pattern="\d{4,6}"
+              required
+              value={permPin}
+              onChange={(e) => setPermPin(e.target.value.replace(/\D/g, "").slice(0, 6))}
+              className="pin !text-[20px]"
+            />
+            {permError ? <Note tone="danger">{permError}</Note> : null}
+            <PillButton type="submit" size="md" disabled={permSubmitting}>
+              {permSubmitting ? "Saving…" : "Save code"}
+            </PillButton>
           </form>
-        </div>
+        </Sheet>
       ) : null}
-    </div>
+    </>
   );
 }

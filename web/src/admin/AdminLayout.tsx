@@ -48,7 +48,7 @@ export function AdminLayout() {
   }
 
   return (
-    <div className="flex min-h-dvh flex-col bg-slate-50 md:flex-row">
+    <div className="flex min-h-dvh flex-col bg-slate-50 text-slate-900 [color-scheme:light] md:flex-row">
       <aside className="border-b border-slate-200 bg-white md:w-60 md:shrink-0 md:border-r md:border-b-0">
         <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3.5">
           <div className="flex items-center gap-2.5">

@@ -3,11 +3,13 @@ import { useNavigate } from "react-router-dom";
 import { apiFetch } from "../api/client";
 import type { PublicConfigResponse } from "../api/generated/PublicConfigResponse";
 import { useAuth } from "../auth/AuthContext";
+import { BottomBar, Field, Note, PillButton, Screen, Wordmark, useShellChrome } from "../ui/kit";
 
 export function SignInPage() {
+  useShellChrome();
   const { me, refresh } = useAuth();
   const navigate = useNavigate();
-  const [siteName, setSiteName] = useState("Gatey");
+  const [siteName, setSiteName] = useState("");
   const [identifier, setIdentifier] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -45,60 +47,43 @@ export function SignInPage() {
   }
 
   return (
-    <main className="flex min-h-dvh items-center justify-center bg-slate-100 p-4">
-      <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
-        <div className="mb-6 flex items-center gap-3">
-          <img src="/gatey-icon-192.png" alt="" className="size-12 rounded-xl" />
-          <div>
-            <p className="text-xs font-semibold tracking-wide text-slate-500 uppercase">{siteName}</p>
-            <h1 className="text-xl font-semibold text-slate-900">Sign in to Gatey</h1>
-          </div>
+    <Screen>
+      <form onSubmit={onSubmit} className="flex grow flex-col">
+        <header className="flex h-11 items-center px-6">
+          <Wordmark />
+        </header>
+        <div className="flex flex-col gap-2 px-6 pt-3.5">
+          <h1 className="font-display text-[42px] leading-[48px] tracking-[-0.02em]">Sign in</h1>
+          <p className="min-h-[22px] text-[15px] leading-[22px] text-muted">{siteName}</p>
         </div>
-
-        <form onSubmit={onSubmit} className="space-y-4">
-          <div>
-            <label htmlFor="identifier" className="block text-sm font-medium text-slate-700">
-              Username or email
-            </label>
-            <input
-              id="identifier"
-              type="text"
-              autoComplete="username"
-              autoCapitalize="none"
-              required
-              value={identifier}
-              onChange={(e) => setIdentifier(e.target.value)}
-              className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2.5 text-base focus:border-slate-900 focus:outline-none"
-            />
-          </div>
-          <div>
-            <label htmlFor="password" className="block text-sm font-medium text-slate-700">
-              Password
-            </label>
-            <input
-              id="password"
-              type="password"
-              autoComplete="current-password"
-              required
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="mt-1 block w-full rounded-lg border border-slate-300 px-3 py-2.5 text-base focus:border-slate-900 focus:outline-none"
-            />
-          </div>
-          {error ? (
-            <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700">
-              {error}
-            </p>
-          ) : null}
-          <button
-            type="submit"
-            disabled={pending}
-            className="w-full rounded-xl bg-slate-900 px-4 py-3 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:opacity-50"
-          >
+        <div className="flex flex-col gap-5 px-6 pt-6">
+          <Field
+            label="Username or email"
+            type="text"
+            autoComplete="username"
+            autoCapitalize="none"
+            autoCorrect="off"
+            required
+            value={identifier}
+            onChange={(e) => setIdentifier(e.target.value)}
+          />
+          <Field
+            label="Password"
+            type="password"
+            autoComplete="current-password"
+            required
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+          {error ? <Note tone="danger">{error}</Note> : null}
+        </div>
+        <div aria-hidden="true" className="retro-grid mt-2.5 min-h-6 grow" />
+        <BottomBar>
+          <PillButton type="submit" disabled={pending}>
             {pending ? "Signing in…" : "Sign in"}
-          </button>
-        </form>
-      </div>
-    </main>
+          </PillButton>
+        </BottomBar>
+      </form>
+    </Screen>
   );
 }
