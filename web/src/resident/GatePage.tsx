@@ -26,8 +26,20 @@ function RowValue({ children }: { children: ReactNode }) {
   );
 }
 
-function CameraTile({ camera, label, tick, onOpen }: { camera: Camera; label: string; tick: number; onOpen: () => void }) {
-  const src = `/api/cameras/${camera}/snapshot?t=${tick}`;
+function CameraTile({
+  camera,
+  label,
+  tick,
+  active,
+  onOpen,
+}: {
+  camera: Camera;
+  label: string;
+  tick: number;
+  active: boolean;
+  onOpen: () => void;
+}) {
+  const src = active ? `/api/cameras/${camera}/stream?t=${tick}` : `/api/cameras/${camera}/snapshot?t=${tick}`;
   const [failedSrc, setFailedSrc] = useState("");
   const failed = failedSrc === src;
   return (
@@ -42,7 +54,6 @@ function CameraTile({ camera, label, tick, onOpen }: { camera: Camera; label: st
       ) : (
         <img src={src} alt="" onError={() => setFailedSrc(src)} className="size-full object-cover" />
       )}
-      <span aria-hidden="true" className="scanlines pointer-events-none absolute inset-0" />
       <span className="absolute bottom-2 left-2 rounded-[3px] bg-chip px-[7px] py-1 font-display text-[9px] leading-none tracking-[0.12em] text-chip-ink uppercase">
         {label}
       </span>
@@ -69,6 +80,9 @@ export function GatePage() {
   } = useResident();
 
   const [camTick, setCamTick] = useState(() => Date.now());
+  const [pageVisible, setPageVisible] = useState(() =>
+    typeof document === "undefined" ? true : document.visibilityState === "visible",
+  );
   const [expandedCam, setExpandedCam] = useState<Camera | null>(null);
   const [copied, setCopied] = useState(false);
   const [partyOpen, setPartyOpen] = useState(false);
@@ -78,12 +92,17 @@ export function GatePage() {
   const [partySubmitting, setPartySubmitting] = useState(false);
   const [partyFormError, setPartyFormError] = useState("");
 
+  // Pause live MJPEG streams when the browser/PWA goes into the background, and
+  // reconnect seamlessly when returning to the foreground.
   useEffect(() => {
     if (!me?.camerasConfigured) return;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") setCamTick(Date.now());
-    }, 30_000);
-    return () => window.clearInterval(timer);
+    const onVisibility = () => {
+      const visible = document.visibilityState === "visible";
+      setPageVisible(visible);
+      if (visible) setCamTick(Date.now());
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
   }, [me?.camerasConfigured]);
 
   const openPartySheet = useCallback(() => {
@@ -200,7 +219,14 @@ export function GatePage() {
       {me?.camerasConfigured ? (
         <div className="grid grid-cols-2 gap-2.5 px-6 pt-[22px]">
           {CAMERAS.map((cam) => (
-            <CameraTile key={cam.id} camera={cam.id} label={cam.label} tick={camTick} onOpen={() => setExpandedCam(cam.id)} />
+            <CameraTile
+              key={cam.id}
+              camera={cam.id}
+              label={cam.label}
+              tick={camTick}
+              active={pageVisible && expandedCam === null}
+              onOpen={() => setExpandedCam(cam.id)}
+            />
           ))}
         </div>
       ) : null}
@@ -275,7 +301,7 @@ export function GatePage() {
           </div>
           <div className="flex grow items-center justify-center p-2">
             <img
-              src={`/api/cameras/${expandedCam}/snapshot?t=${camTick}`}
+              src={`/api/cameras/${expandedCam}/stream?t=${camTick}`}
               alt={`${CAMERAS.find((c) => c.id === expandedCam)?.label} camera`}
               onClick={(e) => e.stopPropagation()}
               className="max-h-full max-w-full rounded-lg"

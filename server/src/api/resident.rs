@@ -182,15 +182,17 @@ pub async fn events_sse(
     }
 
     let guard = state.events.subscribe();
+    let shutdown_rx = state.shutdown_rx();
     let initial_status = state.unifi.get_gate_status(false).await.ok();
     let initial_party = get_party_mode(&state.db).ok().flatten();
 
-    let stream = async_stream_sse(guard, initial_status, initial_party);
+    let stream = async_stream_sse(guard, shutdown_rx, initial_status, initial_party);
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20))))
 }
 
 fn async_stream_sse(
     guard: crate::domain::events::SubscriptionGuard,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     initial_status: Option<GateStatus>,
     initial_party: Option<PartyModeView>,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
@@ -206,7 +208,8 @@ fn async_stream_sse(
         initial.push(Ok(Event::default().data(json)));
     }
 
-    // Hold `guard` in a tiny channel task so SubscriptionGuard drops cleanly on disconnect.
+    // Hold `guard` in a tiny channel task so SubscriptionGuard drops cleanly on disconnect
+    // and exits immediately on SIGTERM/SIGINT so restarts don't block on open SSE tabs.
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
     tokio::spawn(async move {
         let mut g = guard;
@@ -216,16 +219,19 @@ fn async_stream_sse(
             }
         }
         loop {
-            match g.rx.recv().await {
-                Ok(ev) => {
-                    if let Ok(json) = serde_json::to_string(&ev)
-                        && tx.send(Ok(Event::default().data(json))).await.is_err()
-                    {
-                        break;
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                res = g.rx.recv() => match res {
+                    Ok(ev) => {
+                        if let Ok(json) = serde_json::to_string(&ev)
+                            && tx.send(Ok(Event::default().data(json))).await.is_err()
+                        {
+                            break;
+                        }
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -614,7 +620,7 @@ pub async fn cancel_party(
     }
 }
 
-// --- Camera snapshots ---
+// --- Camera snapshots & live MJPEG stream ---
 
 pub async fn camera_snapshot(
     State(state): State<Arc<AppState>>,
@@ -636,5 +642,72 @@ pub async fn camera_snapshot(
             ("x-gatey-captured-at", captured_at),
         ],
         frame.bytes.as_ref().clone(),
+    ))
+}
+
+fn format_mjpeg_part(jpeg: &[u8]) -> Vec<u8> {
+    let header = format!(
+        "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
+        jpeg.len()
+    );
+    let mut out = Vec::with_capacity(header.len() + jpeg.len() + 2);
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(jpeg);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+pub async fn camera_stream(
+    State(state): State<Arc<AppState>>,
+    caller: GateCaller,
+    Path(camera): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    if !caller.has_scope("gate:read") && !caller.has_scope("cameras:read") {
+        return Err(AppError::Forbidden("Token lacks cameras:read scope.".into()));
+    }
+
+    let mut sub = state.cameras.subscribe_live(&camera).await?;
+    let mut shutdown_rx = state.shutdown_rx();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, Infallible>>(4);
+
+    tokio::spawn(async move {
+        // Emit the hot cached frame immediately (<1ms) so the image slams into place!
+        let initial = sub.rx.borrow_and_update().clone();
+        if let Some(frame) = initial
+            && tx.send(Ok(format_mjpeg_part(&frame.bytes))).await.is_err()
+        {
+            return;
+        }
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                res = sub.rx.changed() => match res {
+                    Ok(()) => {
+                        let Some(frame) = sub.rx.borrow_and_update().clone() else {
+                            continue;
+                        };
+                        // Drop frame if client is slow rather than piling up latency.
+                        match tx.try_send(Ok(format_mjpeg_part(&frame.bytes))) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    });
+
+    let body = axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+    Ok((
+        StatusCode::OK,
+        [
+            ("content-type", "multipart/x-mixed-replace; boundary=frame"),
+            ("cache-control", "private, no-store, no-cache, max-age=0"),
+            ("x-accel-buffering", "no"),
+        ],
+        body,
     ))
 }

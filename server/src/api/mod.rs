@@ -73,6 +73,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .delete(resident::cancel_party),
         )
         .route("/api/cameras/{camera}/snapshot", get(resident::camera_snapshot))
+        .route("/api/cameras/{camera}/stream", get(resident::camera_stream))
         // Apple Shortcuts
         .route(
             "/api/shortcuts",

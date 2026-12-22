@@ -109,13 +109,18 @@ async fn run_serve(config: Config) -> anyhow::Result<()> {
     spawn_party_reconciler(state.clone());
     spawn_unifi_sync_loops(state.clone());
     spawn_gate_status_poller(state.clone());
+    state.cameras.spawn_workers(state.shutdown_rx());
 
+    let shutdown_state = state.clone();
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     tracing::info!(addr = %bind_addr, "Gatey v2 listening");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            shutdown_state.trigger_shutdown();
+        })
         .await?;
     Ok(())
 }

@@ -1,19 +1,21 @@
 use std::collections::HashMap;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{watch, Mutex, Notify};
 
 use crate::config::Config;
 use crate::error::AppError;
 
-const SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(4);
-const IDLE_SHUTDOWN: Duration = Duration::from_secs(60);
+const SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(30);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(12);
+const LIVE_IDLE_GRACE: Duration = Duration::from_secs(10);
 const MAX_SNAPSHOT_BYTES: usize = 5 * 1024 * 1024;
+const CAMERA_NAMES: [&str; 2] = ["person", "road"];
 
 #[derive(Clone)]
 pub struct CachedFrame {
@@ -22,199 +24,393 @@ pub struct CachedFrame {
     pub instant: Instant,
 }
 
-struct CameraWorkerState {
-    latest: Option<CachedFrame>,
-    last_requested: Instant,
-    running: bool,
-    last_error: Option<String>,
+struct CameraSlot {
+    frame_tx: watch::Sender<Option<CachedFrame>>,
+    last_error: Mutex<Option<String>>,
+    live_viewers: Arc<AtomicUsize>,
+    live_notify: Arc<Notify>,
+}
+
+pub struct LiveFrameSubscription {
+    pub rx: watch::Receiver<Option<CachedFrame>>,
+    viewers: Arc<AtomicUsize>,
     notify: Arc<Notify>,
 }
 
-/// Demand-driven warm FFmpeg frame grabber per camera:
-/// - Starts on first snapshot request, emitting keyframes at ~0.5 fps into memory
-/// - Subsequent snapshot requests return in <5ms while warm
-/// - Automatically terminates FFmpeg after 60s of zero viewers
+impl Drop for LiveFrameSubscription {
+    fn drop(&mut self) {
+        self.viewers.fetch_sub(1, Ordering::Relaxed);
+        self.notify.notify_one();
+    }
+}
+
+/// Hybrid camera manager combining instant snapshots with live MJPEG video:
+/// 1. An always-warm keyframe-only worker (`-skip_frame nokey -fps_mode passthrough`,
+///    ~1 frame every 3s, <1% CPU) keeps the latest JPEG hot in RAM so both `/snapshot`
+///    and the first frame of `/stream` slam into place in <1ms.
+/// 2. While >=1 viewer is connected to `/stream`, an on-demand 5 fps MJPEG worker
+///    broadcasts live motion frames to every viewer via the same `watch` channel,
+///    then exits cleanly 10s after the last viewer disconnects.
 #[derive(Clone)]
 pub struct CameraManager {
     config: Arc<Config>,
-    workers: Arc<Mutex<HashMap<String, Arc<Mutex<CameraWorkerState>>>>>,
+    slots: Arc<Mutex<HashMap<String, Arc<CameraSlot>>>>,
 }
 
 impl CameraManager {
     pub fn new(config: Arc<Config>) -> Self {
         Self {
             config,
-            workers: Arc::new(Mutex::new(HashMap::new())),
+            slots: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    async fn get_or_create_slot(&self, camera: &str) -> Arc<CameraSlot> {
+        let mut map = self.slots.lock().await;
+        map.entry(camera.to_string())
+            .or_insert_with(|| {
+                let (frame_tx, _) = watch::channel(None);
+                Arc::new(CameraSlot {
+                    frame_tx,
+                    last_error: Mutex::new(None),
+                    live_viewers: Arc::new(AtomicUsize::new(0)),
+                    live_notify: Arc::new(Notify::new()),
+                })
+            })
+            .clone()
+    }
+
+    /// Starts the always-warm keyframe worker and on-demand live-stream supervisor
+    /// for every configured camera.
+    pub fn spawn_workers(&self, shutdown_rx: watch::Receiver<bool>) {
+        for cam in CAMERA_NAMES {
+            let Some(url) = self.config.camera_url(cam).map(str::to_string) else {
+                continue;
+            };
+            let mgr = self.clone();
+            let insecure = self.config.camera_insecure_tls;
+            let cam_name = cam.to_string();
+            let rx1 = shutdown_rx.clone();
+            let rx2 = shutdown_rx.clone();
+            let url2 = url.clone();
+            let cam_name2 = cam_name.clone();
+
+            tokio::spawn(async move {
+                let slot = mgr.get_or_create_slot(&cam_name).await;
+                supervise_keyframe_worker(cam_name, url, insecure, slot.clone(), rx1).await;
+            });
+
+            let mgr2 = self.clone();
+            tokio::spawn(async move {
+                let slot = mgr2.get_or_create_slot(&cam_name2).await;
+                supervise_live_worker(cam_name2, url2, insecure, slot, rx2).await;
+            });
         }
     }
 
     pub async fn get_snapshot(&self, camera: &str) -> Result<CachedFrame, AppError> {
-        let url = self
+        let _url = self
             .config
             .camera_url(camera)
-            .ok_or_else(|| AppError::NotFound("Camera not found.".to_string()))?
-            .to_string();
+            .ok_or_else(|| AppError::NotFound("Camera not found.".to_string()))?;
 
-        let worker = {
-            let mut map = self.workers.lock().await;
-            map.entry(camera.to_string())
-                .or_insert_with(|| {
-                    Arc::new(Mutex::new(CameraWorkerState {
-                        latest: None,
-                        last_requested: Instant::now(),
-                        running: false,
-                        last_error: None,
-                        notify: Arc::new(Notify::new()),
-                    }))
-                })
-                .clone()
-        };
+        let slot = self.get_or_create_slot(camera).await;
+        let mut rx = slot.frame_tx.subscribe();
 
-        let (need_spawn, notify) = {
-            let mut st = worker.lock().await;
-            st.last_requested = Instant::now();
-            if let Some(frame) = &st.latest
-                && frame.instant.elapsed() <= SNAPSHOT_MAX_AGE
-            {
-                return Ok(frame.clone());
-            }
-            let spawn = !st.running;
-            if spawn {
-                st.running = true;
-                st.last_error = None;
-            }
-            (spawn, st.notify.clone())
-        };
-
-        if need_spawn {
-            let insecure = self.config.camera_insecure_tls;
-            let w_clone = worker.clone();
-            tokio::spawn(async move {
-                run_camera_worker(url, insecure, w_clone).await;
-            });
+        if let Some(frame) = rx.borrow().clone()
+            && frame.instant.elapsed() <= SNAPSHOT_MAX_AGE
+        {
+            return Ok(frame);
         }
 
-        // Wait for a fresh frame or timeout.
         let deadline = Instant::now() + FIRST_FRAME_TIMEOUT;
         loop {
-            {
-                let st = worker.lock().await;
-                if let Some(frame) = &st.latest
-                    && frame.instant.elapsed() <= SNAPSHOT_MAX_AGE
-                {
-                    return Ok(frame.clone());
-                }
-                if !st.running {
-                    let msg = st
-                        .last_error
-                        .clone()
-                        .unwrap_or_else(|| "Camera snapshot is unavailable.".to_string());
-                    return Err(AppError::ServiceUnavailable(msg));
-                }
-            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                let msg = slot
+                    .last_error
+                    .lock()
+                    .await
+                    .clone()
+                    .unwrap_or_else(|| "Camera capture timed out.".to_string());
+                return Err(AppError::ServiceUnavailable(msg));
+            }
+            if tokio::time::timeout(remaining, rx.changed()).await.is_err() {
                 return Err(AppError::ServiceUnavailable(
                     "Camera capture timed out.".to_string(),
                 ));
             }
-            let _ = tokio::time::timeout(remaining, notify.notified()).await;
+            if let Some(frame) = rx.borrow().clone()
+                && frame.instant.elapsed() <= SNAPSHOT_MAX_AGE
+            {
+                return Ok(frame);
+            }
+        }
+    }
+
+    pub async fn subscribe_live(&self, camera: &str) -> Result<LiveFrameSubscription, AppError> {
+        let _url = self
+            .config
+            .camera_url(camera)
+            .ok_or_else(|| AppError::NotFound("Camera not found.".to_string()))?;
+
+        let slot = self.get_or_create_slot(camera).await;
+        slot.live_viewers.fetch_add(1, Ordering::Relaxed);
+        slot.live_notify.notify_one();
+
+        Ok(LiveFrameSubscription {
+            rx: slot.frame_tx.subscribe(),
+            viewers: slot.live_viewers.clone(),
+            notify: slot.live_notify.clone(),
+        })
+    }
+}
+
+async fn supervise_keyframe_worker(
+    name: String,
+    url: String,
+    insecure_tls: bool,
+    slot: Arc<CameraSlot>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut backoff_secs = 1u64;
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        // Only publish keyframes when no live 5fps worker is actively feeding frames,
+        // or if the cached frame is stale (>4s).
+        let got_frame = run_ffmpeg(
+            &url,
+            insecure_tls,
+            StreamMode::KeyframeOnly,
+            &slot,
+            shutdown_rx.clone(),
+            None,
+        )
+        .await;
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        backoff_secs = if got_frame {
+            1
+        } else {
+            (backoff_secs * 2).min(15)
+        };
+        tracing::warn!(camera = %name, retry_in_secs = backoff_secs, "Keyframe camera worker exited; reconnecting");
+        tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
         }
     }
 }
 
-async fn run_camera_worker(url: String, insecure_tls: bool, state: Arc<Mutex<CameraWorkerState>>) {
+async fn supervise_live_worker(
+    name: String,
+    url: String,
+    insecure_tls: bool,
+    slot: Arc<CameraSlot>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut backoff_secs = 1u64;
+    loop {
+        // Sleep with zero CPU while nobody is watching live video.
+        while slot.live_viewers.load(Ordering::Relaxed) == 0 {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            tokio::select! {
+                _ = shutdown_rx.changed() => return,
+                _ = slot.live_notify.notified() => {}
+            }
+        }
+        if *shutdown_rx.borrow() {
+            return;
+        }
+
+        tracing::info!(camera = %name, "Starting live 5fps camera stream");
+        let got_frame = run_ffmpeg(
+            &url,
+            insecure_tls,
+            StreamMode::Live5Fps,
+            &slot,
+            shutdown_rx.clone(),
+            Some((slot.live_viewers.clone(), slot.live_notify.clone())),
+        )
+        .await;
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        if slot.live_viewers.load(Ordering::Relaxed) == 0 {
+            tracing::info!(camera = %name, "Stopped idle live camera stream");
+            backoff_secs = 1;
+            continue;
+        }
+        backoff_secs = if got_frame {
+            1
+        } else {
+            (backoff_secs * 2).min(10)
+        };
+        tokio::select! {
+            _ = shutdown_rx.changed() => return,
+            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamMode {
+    KeyframeOnly,
+    Live5Fps,
+}
+
+async fn run_ffmpeg(
+    url: &str,
+    insecure_tls: bool,
+    mode: StreamMode,
+    slot: &Arc<CameraSlot>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    idle_watch: Option<(Arc<AtomicUsize>, Arc<Notify>)>,
+) -> bool {
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp"]);
     if insecure_tls {
         cmd.args(["-tls_verify", "0"]);
     }
-    // Wait for keyframes to avoid corrupt HEVC P-frame JPEGs, then emit MJPEG frames continuously.
-    cmd.args([
-        "-skip_frame",
-        "nokey",
-        "-i",
-        &url,
-        "-an",
-        "-vf",
-        "fps=0.5",
-        "-q:v",
-        "4",
-        "-f",
-        "image2pipe",
-        "-vcodec",
-        "mjpeg",
-        "pipe:1",
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    match mode {
+        StreamMode::KeyframeOnly => {
+            cmd.args([
+                "-skip_frame",
+                "nokey",
+                "-i",
+                url,
+                "-an",
+                "-fps_mode",
+                "passthrough",
+                "-vf",
+                "scale=960:-2",
+                "-q:v",
+                "7",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+            ]);
+        }
+        StreamMode::Live5Fps => {
+            cmd.args([
+                "-i",
+                url,
+                "-an",
+                "-vf",
+                "fps=5,scale=960:-2",
+                "-q:v",
+                "8",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+            ]);
+        }
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
-            let mut st = state.lock().await;
-            st.running = false;
-            st.last_error = Some(format!("Camera capture could not start: {err}"));
-            st.notify.notify_waiters();
-            return;
+            *slot.last_error.lock().await = Some(format!("Camera capture could not start: {err}"));
+            return false;
         }
     };
 
     let Some(mut stdout) = child.stdout.take() else {
-        let mut st = state.lock().await;
-        st.running = false;
-        st.last_error = Some("Camera capture pipe unavailable.".to_string());
-        st.notify.notify_waiters();
-        return;
+        *slot.last_error.lock().await = Some("Camera capture pipe unavailable.".to_string());
+        return false;
     };
 
-    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut buf: Vec<u8> = Vec::with_capacity(128 * 1024);
     let mut chunk = [0u8; 16 * 1024];
+    let mut got_any_frame = false;
+    let mut zero_viewers_since: Option<Instant> = None;
 
     loop {
-        // Check idle timeout periodically
-        let idle = {
-            let st = state.lock().await;
-            st.last_requested.elapsed() > IDLE_SHUTDOWN
-        };
-        if idle {
-            let _ = child.kill().await;
-            break;
+        if let Some((ref viewers, _)) = idle_watch {
+            if viewers.load(Ordering::Relaxed) == 0 {
+                let since = *zero_viewers_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= LIVE_IDLE_GRACE {
+                    let _ = child.kill().await;
+                    break;
+                }
+            } else {
+                zero_viewers_since = None;
+            }
         }
 
-        let read_res = tokio::time::timeout(Duration::from_secs(5), stdout.read(&mut chunk)).await;
-        match read_res {
-            Ok(Ok(0)) => break, // EOF
-            Ok(Ok(n)) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.len() > MAX_SNAPSHOT_BYTES * 2 {
-                    buf.clear();
-                    continue;
+        let read_timeout = if idle_watch.is_some() {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(20)
+        };
+        let read_fut = tokio::time::timeout(read_timeout, stdout.read(&mut chunk));
+
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                let _ = child.kill().await;
+                break;
+            }
+            read_res = read_fut => match read_res {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > MAX_SNAPSHOT_BYTES * 2 {
+                        buf.clear();
+                        continue;
+                    }
+                    while let Some(frame) = extract_jpeg(&mut buf) {
+                        if frame.len() <= MAX_SNAPSHOT_BYTES {
+                            got_any_frame = true;
+                            // Avoid overwriting fresh live 5fps frames with slower keyframe snapshots.
+                            let skip_publish = mode == StreamMode::KeyframeOnly
+                                && slot.live_viewers.load(Ordering::Relaxed) > 0
+                                && slot
+                                    .frame_tx
+                                    .borrow()
+                                    .as_ref()
+                                    .is_some_and(|f| f.instant.elapsed() < Duration::from_secs(2));
+                            if !skip_publish {
+                                let _ = slot.frame_tx.send(Some(CachedFrame {
+                                    bytes: Arc::new(frame),
+                                    captured_at: chrono::Utc::now(),
+                                    instant: Instant::now(),
+                                }));
+                            }
+                            *slot.last_error.lock().await = None;
+                        }
+                    }
                 }
-                while let Some(frame) = extract_jpeg(&mut buf) {
-                    if frame.len() <= MAX_SNAPSHOT_BYTES {
-                        let mut st = state.lock().await;
-                        st.latest = Some(CachedFrame {
-                            bytes: Arc::new(frame),
-                            captured_at: chrono::Utc::now(),
-                            instant: Instant::now(),
-                        });
-                        st.last_error = None;
-                        st.notify.notify_waiters();
+                Ok(Err(_)) => {
+                    let _ = child.kill().await;
+                    break;
+                }
+                Err(_) => {
+                    // For KeyframeOnly, a 20s silence means a stalled RTSP stream; reconnect.
+                    // For Live5Fps, a 2s tick just lets us re-check the idle viewer timer.
+                    if idle_watch.is_none() {
+                        let _ = child.kill().await;
+                        break;
                     }
                 }
             }
-            Ok(Err(_)) => break,
-            Err(_) => continue, // read timeout: loop back to check idle timer
         }
     }
 
     let _ = child.wait().await;
-    let mut st = state.lock().await;
-    st.running = false;
-    st.notify.notify_waiters();
+    got_any_frame
 }
 
 /// Extracts one complete JPEG (`FF D8 ... FF D9`) from a streaming MJPEG buffer.

@@ -131,11 +131,6 @@
   text-decoration: none;
 }
 
-/* Camera tiles get faint scanlines, like a monitor. */
-.scanlines {
-  background: repeating-linear-gradient(to bottom, var(--scan) 0, var(--scan) 1px, transparent 1px, transparent 3px);
-}
-
 /* Dark mode only: a faint perspective grid in the empty space above the main button. */
 .retro-grid {
   position: relative;

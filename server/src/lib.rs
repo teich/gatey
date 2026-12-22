@@ -9,7 +9,7 @@ pub mod unifi;
 
 use std::sync::Arc;
 
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 
 use crate::config::Config;
 use crate::db::Db;
@@ -25,6 +25,7 @@ pub struct AppState {
     pub cameras: CameraManager,
     pub inventory_lock: Mutex<()>,
     pub access_sync_lock: Mutex<()>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl AppState {
@@ -32,6 +33,7 @@ impl AppState {
         let config = Arc::new(config);
         let unifi = UnifiClient::new(config.clone())?;
         let cameras = CameraManager::new(config.clone());
+        let (shutdown_tx, _) = watch::channel(false);
         Ok(Arc::new(Self {
             config,
             db,
@@ -40,6 +42,15 @@ impl AppState {
             cameras,
             inventory_lock: Mutex::new(()),
             access_sync_lock: Mutex::new(()),
+            shutdown_tx,
         }))
+    }
+
+    pub fn shutdown_rx(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
     }
 }
