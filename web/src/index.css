@@ -1,0 +1,12 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+}
+
+.pin-digits {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.14em;
+}

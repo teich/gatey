@@ -1,0 +1,31 @@
+[Unit]
+Description=Gatey residential gate controller (single-binary Rust server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gatey
+Group=gatey
+WorkingDirectory=/var/lib/gatey
+EnvironmentFile=/etc/wtr-secrets/gatey.env
+Environment=GATEY_BIND_ADDR=127.0.0.1
+Environment=GATEY_PORT=3002
+Environment=GATEY_DB_PATH=/var/lib/gatey/gatey.sqlite
+Environment=RUST_LOG=info
+ExecStart=/opt/gatey/gatey serve
+StateDirectory=gatey
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/gatey
+
+[Install]
+WantedBy=multi-user.target

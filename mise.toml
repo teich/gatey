@@ -1,0 +1,28 @@
+[tools]
+node = "22"
+
+[tasks.types]
+description = "Export Rust ts-rs DTO types into web/src/api/generated"
+run = "cargo test --lib export_bindings"
+
+[tasks.test]
+description = "Run Rust unit & Fake-UniFi E2E tests and web typecheck"
+run = """
+cargo test --workspace
+npm --prefix web run typecheck
+"""
+
+[tasks.build]
+description = "Build embedded Vite SPA and release single-binary gatey"
+run = """
+npm --prefix web run build
+cargo build --release
+"""
+
+[tasks.check]
+description = "Run clippy, Rust tests, and frontend build"
+run = """
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+npm --prefix web run build
+"""
