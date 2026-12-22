@@ -1,17 +1,34 @@
 import { useCallback, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
 import { apiFetch } from "../api/client";
+import type { CodeSchedule } from "../api/generated/CodeSchedule";
 import type { GateCodeWithUsage } from "../api/generated/GateCodeWithUsage";
 import type { HouseholdPermanentCode } from "../api/generated/HouseholdPermanentCode";
 import { useAuth } from "../auth/AuthContext";
 import { BackLink, BottomBar, Field, Note, PillButton, PillLink, Sheet, TextAction } from "../ui/kit";
-import { classifyTemp, codeDetail, untilText } from "./format";
+import { codeDetail, codeRuleSummary, formatSchedule, isCodeCurrent, untilText } from "./format";
 import { useResident } from "./ResidentLayout";
 
-/** Text a resident sends to a guest. */
-export function shareText(siteName: string, label: string, pin: string, endsAt: string | null, tz: string, nowMs: number) {
-  const until = endsAt ? ` Works until ${untilText(endsAt, tz, nowMs)}.` : "";
-  return `${siteName} code for ${label}: ${pin}.${until}`;
+/** Text a resident sends to a guest or vendor. */
+export function shareText(
+  siteName: string,
+  label: string,
+  pin: string,
+  endsAt: string | null,
+  schedule: CodeSchedule | null,
+  tz: string,
+  nowMs: number,
+) {
+  const sched = formatSchedule(schedule);
+  let window = "";
+  if (sched && endsAt) {
+    window = ` Works ${sched}, until ${untilText(endsAt, tz, nowMs)}.`;
+  } else if (sched) {
+    window = ` Works ${sched}.`;
+  } else if (endsAt) {
+    window = ` Works until ${untilText(endsAt, tz, nowMs)}.`;
+  }
+  return `${siteName} code for ${label}: ${pin}.${window}`;
 }
 
 export async function shareOrCopy(title: string, text: string) {
@@ -86,31 +103,42 @@ export function CodesPage() {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
 
-  // House code / always-on code form
-  const [permMode, setPermMode] = useState<"home" | "ongoing" | null>(null);
-  const [permTargetId, setPermTargetId] = useState("");
-  const [permLabel, setPermLabel] = useState("");
-  const [permPin, setPermPin] = useState("");
-  const [permSubmitting, setPermSubmitting] = useState(false);
-  const [permError, setPermError] = useState("");
+  // House code edit sheet
+  const [homeOpen, setHomeOpen] = useState(false);
+  const [homePin, setHomePin] = useState("");
+  const [homeSubmitting, setHomeSubmitting] = useState(false);
+  const [homeError, setHomeError] = useState("");
 
   const homeCode = useMemo(() => codes.find((c) => c.kind === "home" && !c.disabledAt), [codes]);
-  const ongoingCodes = useMemo(() => codes.filter((c) => c.kind === "ongoing" && !c.disabledAt), [codes]);
-  const personalCodes = useMemo(() => {
-    const managedPins = new Set([homeCode?.pin, ...ongoingCodes.map((c) => c.pin)].filter(Boolean));
-    return (me?.storedPermanentCodes || []).filter((c) => !managedPins.has(c.pin));
-  }, [homeCode, me?.storedPermanentCodes, ongoingCodes]);
 
-  const guests = useMemo(() => {
-    const current: GateCodeWithUsage[] = [];
+  const otherCodes = useMemo(() => {
+    const active: GateCodeWithUsage[] = [];
     const past: GateCodeWithUsage[] = [];
-    for (const code of codes.filter((c) => c.kind === "temporary")) {
-      const st = classifyTemp(code, now);
-      if (st === "active" || st === "upcoming") current.push(code);
+    for (const code of codes) {
+      if (code.kind === "home") continue;
+      if (isCodeCurrent(code, now)) active.push(code);
       else past.push(code);
     }
-    return { current, past };
+    // Float expiring codes to the top (soonest first), then ongoing codes alphabetically.
+    active.sort((a, b) => {
+      if (a.endsAt && b.endsAt) return a.endsAt.localeCompare(b.endsAt);
+      if (a.endsAt) return -1;
+      if (b.endsAt) return 1;
+      return a.label.localeCompare(b.label, undefined, { sensitivity: "base" });
+    });
+    // Most recently ended/cancelled first.
+    past.sort((a, b) => {
+      const ta = a.disabledAt || a.endsAt || a.startsAt;
+      const tb = b.disabledAt || b.endsAt || b.startsAt;
+      return tb.localeCompare(ta);
+    });
+    return { active, past };
   }, [codes, now]);
+
+  const personalCodes = useMemo(() => {
+    const managedPins = new Set([homeCode?.pin, ...otherCodes.active.map((c) => c.pin)].filter(Boolean));
+    return (me?.storedPermanentCodes || []).filter((c) => !managedPins.has(c.pin));
+  }, [homeCode, me?.storedPermanentCodes, otherCodes.active]);
 
   const flashCopied = useCallback((id: string) => {
     setCopiedId(id);
@@ -128,7 +156,10 @@ export function CodesPage() {
 
   async function share(code: GateCodeWithUsage) {
     try {
-      const result = await shareOrCopy(`${siteName} code`, shareText(siteName, code.label, code.pin, code.endsAt, tz, now));
+      const result = await shareOrCopy(
+        `${siteName} code`,
+        shareText(siteName, code.label, code.pin, code.endsAt, code.schedule, tz, now),
+      );
       if (result === "copied") flashCopied(`share:${code.id}`);
     } catch {
       setActionError("Could not share. Copy the digits instead.");
@@ -157,61 +188,48 @@ export function CodesPage() {
   }
 
   function openHomeForm() {
-    setPermMode("home");
-    setPermTargetId(homeCode?.id || "");
-    setPermLabel(`${householdName} gate code`);
-    setPermPin(homeCode?.pin || "");
-    setPermError("");
+    setHomePin(homeCode?.pin || "");
+    setHomeError("");
+    setHomeOpen(true);
   }
+  const closeHomeForm = useCallback(() => setHomeOpen(false), []);
 
-  function openOngoingForm() {
-    setPermMode("ongoing");
-    setPermTargetId("");
-    setPermLabel("");
-    setPermPin("");
-    setPermError("");
-  }
-  const closePermForm = useCallback(() => setPermMode(null), []);
-
-  async function submitPermanent(e: FormEvent) {
+  async function submitHomeCode(e: FormEvent) {
     e.preventDefault();
-    if (!/^\d{4,6}$/.test(permPin.trim())) {
-      setPermError("Use 4 to 6 digits.");
+    if (!/^\d{4,6}$/.test(homePin.trim())) {
+      setHomeError("Use 4 to 6 digits.");
       return;
     }
-    if (permMode === "ongoing" && !permLabel.trim()) {
-      setPermError("Name is required.");
-      return;
-    }
-    setPermSubmitting(true);
-    setPermError("");
+    setHomeSubmitting(true);
+    setHomeError("");
     try {
-      if (permMode === "home" && permTargetId) {
-        await apiFetch(`/api/gate-codes/${encodeURIComponent(permTargetId)}`, {
+      if (homeCode) {
+        await apiFetch(`/api/gate-codes/${encodeURIComponent(homeCode.id)}`, {
           method: "PATCH",
-          body: JSON.stringify({ label: `${householdName} gate code`, pin: permPin.trim() }),
+          body: JSON.stringify({ label: `${householdName} gate code`, pin: homePin.trim() }),
         });
       } else {
         await apiFetch("/api/gate-codes", {
           method: "POST",
           body: JSON.stringify({
-            label: permMode === "home" ? `${householdName} gate code` : permLabel.trim(),
-            kind: permMode,
-            pin: permPin.trim(),
+            label: `${householdName} gate code`,
+            kind: "home",
+            pin: homePin.trim(),
           }),
         });
       }
       await refreshCodes();
-      setPermMode(null);
+      setHomeOpen(false);
     } catch (err) {
-      setPermError(err instanceof Error ? err.message : "Could not save this code.");
+      setHomeError(err instanceof Error ? err.message : "Could not save this code.");
     } finally {
-      setPermSubmitting(false);
+      setHomeSubmitting(false);
     }
   }
 
   const sel = selected?.code;
   const selManaged = selected?.type === "managed" ? selected.code : null;
+  const hasAnyActive = otherCodes.active.length > 0 || personalCodes.length > 0;
 
   return (
     <>
@@ -242,48 +260,35 @@ export function CodesPage() {
       ) : null}
 
       <section className="mx-6 mt-[22px] flex flex-col">
-        <SectionHead title="Always on" note="No end date" />
-        {ongoingCodes.map((code) => (
-          <CodeRow
-            key={code.id}
-            label={code.label}
-            detail={codeDetail(code, tz, now)}
-            pin={code.pin}
-            onClick={() => setSelected({ type: "managed", code })}
-          />
-        ))}
-        {personalCodes.map((code) => (
-          <CodeRow
-            key={code.id}
-            label={code.label}
-            detail="Personal PIN"
-            pin={code.pin}
-            onClick={() => setSelected({ type: "personal", code })}
-          />
-        ))}
-        <TextAction onClick={openOngoingForm} className="self-start">
-          Add always-on code
-        </TextAction>
-      </section>
-
-      <section className="mx-6 mt-4 flex flex-col">
-        <SectionHead title="Guests" note="Expire by themselves" />
+        <SectionHead title="Other codes" note="Only your house" />
         {!codesReady ? (
           <p className="flex h-[58px] items-center border-b border-line text-[15px] text-muted">Loading…</p>
-        ) : guests.current.length === 0 ? (
+        ) : !hasAnyActive ? (
           <p className="flex h-[58px] items-center border-b border-line text-[15px] text-muted">None active</p>
         ) : (
-          guests.current.map((code) => (
-            <CodeRow
-              key={code.id}
-              label={code.label}
-              detail={codeDetail(code, tz, now)}
-              pin={code.pin}
-              onClick={() => setSelected({ type: "managed", code })}
-            />
-          ))
+          <>
+            {otherCodes.active.map((code) => (
+              <CodeRow
+                key={code.id}
+                label={code.label}
+                detail={codeDetail(code, tz, now)}
+                pin={code.pin}
+                onClick={() => setSelected({ type: "managed", code })}
+              />
+            ))}
+            {personalCodes.map((code) => (
+              <CodeRow
+                key={code.id}
+                label={code.label}
+                detail="Personal PIN"
+                pin={code.pin}
+                onClick={() => setSelected({ type: "personal", code })}
+              />
+            ))}
+          </>
         )}
-        {guests.past.length > 0 ? (
+
+        {otherCodes.past.length > 0 ? (
           <>
             <button
               type="button"
@@ -291,11 +296,11 @@ export function CodesPage() {
               onClick={() => setPastOpen((v) => !v)}
               className="flex h-11 items-center gap-1 self-start text-[15px] text-muted"
             >
-              Past and cancelled ({guests.past.length})
+              Past and turned off ({otherCodes.past.length})
               <ChevronDown aria-hidden="true" className={`size-[18px] transition ${pastOpen ? "rotate-180" : ""}`} />
             </button>
             {pastOpen
-              ? guests.past.map((code) => (
+              ? otherCodes.past.map((code) => (
                   <CodeRow key={code.id} label={code.label} detail={codeDetail(code, tz, now)} pin={code.pin} struck />
                 ))
               : null}
@@ -307,15 +312,28 @@ export function CodesPage() {
 
       <BottomBar>
         <PillLink to="/codes/new" size="md">
-          New guest code
+          New code
         </PillLink>
       </BottomBar>
 
       {sel ? (
         <Sheet title={sel.label} onClose={closeSelected}>
-          <div className="flex flex-col gap-1">
+          <div className="flex flex-col gap-1.5">
             <p className="pin text-[44px] leading-[52px] tracking-[0.06em]">{sel.pin}</p>
-            <Note>{selManaged ? codeDetail(selManaged, tz, now) : "Personal PIN. An administrator manages it."}</Note>
+            {selManaged ? (
+              <>
+                <Note>{codeRuleSummary(selManaged, tz, now)}</Note>
+                <Note>
+                  {selManaged.lastUsedAt
+                    ? `Used ${selManaged.useCount} ${selManaged.useCount === 1 ? "time" : "times"} in ${selManaged.usageWindowDays} days.`
+                    : selManaged.lastUseKnown
+                      ? `Not used in the last ${selManaged.usageWindowDays} days.`
+                      : "No usage recorded yet."}
+                </Note>
+              </>
+            ) : (
+              <Note>Personal PIN. An administrator manages it.</Note>
+            )}
           </div>
           {actionError ? <Note tone="danger">{actionError}</Note> : null}
           {confirmDisable && selManaged ? (
@@ -348,21 +366,10 @@ export function CodesPage() {
         </Sheet>
       ) : null}
 
-      {permMode ? (
-        <Sheet title={permMode === "home" ? "House code" : "Always-on code"} onClose={closePermForm}>
-          <form onSubmit={submitPermanent} className="flex flex-col gap-5">
-            {permMode === "ongoing" ? (
-              <Field
-                label="Name"
-                type="text"
-                required
-                placeholder="Gardener, cleaner"
-                value={permLabel}
-                onChange={(e) => setPermLabel(e.target.value)}
-              />
-            ) : (
-              <Note>Everyone at your house uses this at the keypad.</Note>
-            )}
+      {homeOpen ? (
+        <Sheet title="House code" onClose={closeHomeForm}>
+          <form onSubmit={submitHomeCode} className="flex flex-col gap-5">
+            <Note>Everyone at your house uses this at the keypad. Works any time.</Note>
             <Field
               label="Digits"
               hint="4 to 6"
@@ -371,13 +378,13 @@ export function CodesPage() {
               autoComplete="off"
               pattern="\d{4,6}"
               required
-              value={permPin}
-              onChange={(e) => setPermPin(e.target.value.replace(/\D/g, "").slice(0, 6))}
+              value={homePin}
+              onChange={(e) => setHomePin(e.target.value.replace(/\D/g, "").slice(0, 6))}
               className="pin !text-[20px]"
             />
-            {permError ? <Note tone="danger">{permError}</Note> : null}
-            <PillButton type="submit" size="md" disabled={permSubmitting}>
-              {permSubmitting ? "Saving…" : "Save code"}
+            {homeError ? <Note tone="danger">{homeError}</Note> : null}
+            <PillButton type="submit" size="md" disabled={homeSubmitting}>
+              {homeSubmitting ? "Saving…" : "Save code"}
             </PillButton>
           </form>
         </Sheet>

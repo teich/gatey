@@ -40,6 +40,78 @@ impl GateCodeKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, export_to = "../../web/src/api/generated/")]
+pub enum Weekday {
+    Sun,
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../web/src/api/generated/")]
+pub struct CodeSchedule {
+    pub days: Vec<Weekday>,
+    /// 24-hour "HH:MM", e.g. "08:00"
+    pub start_time: String,
+    /// 24-hour "HH:MM", e.g. "17:00"
+    pub end_time: String,
+}
+
+fn parse_hhmm(raw: &str) -> Option<(u8, u8)> {
+    let (h_str, m_str) = raw.trim().split_once(':')?;
+    if h_str.len() != 2 || m_str.len() != 2 {
+        return None;
+    }
+    let h: u8 = h_str.parse().ok()?;
+    let m: u8 = m_str.parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some((h, m))
+}
+
+impl CodeSchedule {
+    /// Validates and canonicalizes a weekly hours schedule.
+    /// Returns `Ok(None)` when the schedule covers all 7 days 00:00–23:59 (equivalent to "Any time").
+    pub fn validate_and_normalize(mut self) -> Result<Option<Self>, AppError> {
+        let Some((sh, sm)) = parse_hhmm(&self.start_time) else {
+            return Err(AppError::BadRequest(
+                "Choose a valid start time (HH:MM).".to_string(),
+            ));
+        };
+        let Some((eh, em)) = parse_hhmm(&self.end_time) else {
+            return Err(AppError::BadRequest(
+                "Choose a valid end time (HH:MM).".to_string(),
+            ));
+        };
+        if (eh, em) <= (sh, sm) {
+            return Err(AppError::BadRequest(
+                "End time must be after start time.".to_string(),
+            ));
+        }
+        self.days.sort();
+        self.days.dedup();
+        if self.days.is_empty() {
+            return Err(AppError::BadRequest(
+                "Choose at least one day of the week.".to_string(),
+            ));
+        }
+        self.start_time = format!("{sh:02}:{sm:02}");
+        self.end_time = format!("{eh:02}:{em:02}");
+        if self.days.len() == 7 && sh == 0 && sm == 0 && eh == 23 && em == 59 {
+            return Ok(None);
+        }
+        Ok(Some(self))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../web/src/api/generated/")]
@@ -52,6 +124,7 @@ pub struct GateCode {
     pub ends_at: Option<String>,
     pub controller_ends_at: String,
     pub unifi_visitor_id: String,
+    pub schedule: Option<CodeSchedule>,
     pub disabled_at: Option<String>,
 }
 
@@ -75,8 +148,13 @@ pub fn parse_pin(raw: Option<&str>) -> Result<Option<String>, AppError> {
     Ok(Some(trimmed.to_string()))
 }
 
+fn parse_schedule_json(raw: Option<String>) -> Option<CodeSchedule> {
+    raw.and_then(|s| serde_json::from_str::<CodeSchedule>(&s).ok())
+}
+
 fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GateCode> {
     let kind_str: String = r.get(3)?;
+    let schedule_raw: Option<String> = r.get(9)?;
     Ok(GateCode {
         id: r.get(0)?,
         label: r.get(1)?,
@@ -86,6 +164,7 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GateCode> {
         ends_at: r.get(5)?,
         controller_ends_at: r.get(6)?,
         unifi_visitor_id: r.get(7)?,
+        schedule: parse_schedule_json(schedule_raw),
         disabled_at: r.get(8)?,
     })
 }
@@ -93,7 +172,7 @@ fn map_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GateCode> {
 pub fn list_gate_codes(db: &Db, household_id: &str) -> Result<Vec<GateCode>, AppError> {
     db.with(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT id, label, pin, kind, starts_at, ends_at, controller_ends_at, unifi_visitor_id, disabled_at
+            "SELECT id, label, pin, kind, starts_at, ends_at, controller_ends_at, unifi_visitor_id, disabled_at, schedule_json
              FROM gate_codes
              WHERE household_id = ?1
              ORDER BY CASE kind WHEN 'home' THEN 0 WHEN 'ongoing' THEN 1 ELSE 2 END,
@@ -110,7 +189,7 @@ pub fn list_gate_codes(db: &Db, household_id: &str) -> Result<Vec<GateCode>, App
 pub fn find_gate_code(db: &Db, household_id: &str, id: &str) -> Result<Option<GateCode>, AppError> {
     db.with(|conn| {
         conn.query_row(
-            "SELECT id, label, pin, kind, starts_at, ends_at, controller_ends_at, unifi_visitor_id, disabled_at
+            "SELECT id, label, pin, kind, starts_at, ends_at, controller_ends_at, unifi_visitor_id, disabled_at, schedule_json
              FROM gate_codes
              WHERE household_id = ?1 AND id = ?2",
             rusqlite::params![household_id, id],
@@ -124,7 +203,7 @@ pub fn find_gate_code(db: &Db, household_id: &str, id: &str) -> Result<Option<Ga
 pub fn find_home_code(db: &Db, household_id: &str) -> Result<Option<GateCode>, AppError> {
     db.with(|conn| {
         conn.query_row(
-            "SELECT id, label, pin, kind, starts_at, ends_at, controller_ends_at, unifi_visitor_id, disabled_at
+            "SELECT id, label, pin, kind, starts_at, ends_at, controller_ends_at, unifi_visitor_id, disabled_at, schedule_json
              FROM gate_codes
              WHERE household_id = ?1 AND kind = 'home' AND disabled_at IS NULL",
             [household_id],
@@ -173,13 +252,14 @@ pub fn managed_visitor_ids(db: &Db) -> Result<std::collections::HashSet<String>,
 pub fn active_gate_codes_all(db: &Db) -> Result<Vec<(String, GateCode)>, AppError> {
     db.with(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT household_id, id, label, pin, kind, starts_at, ends_at, controller_ends_at, unifi_visitor_id, disabled_at
+            "SELECT household_id, id, label, pin, kind, starts_at, ends_at, controller_ends_at, unifi_visitor_id, disabled_at, schedule_json
              FROM gate_codes
              WHERE disabled_at IS NULL",
         )?;
         let rows = stmt
             .query_map([], |r| {
                 let kind_str: String = r.get(4)?;
+                let schedule_raw: Option<String> = r.get(10)?;
                 Ok((
                     r.get::<_, String>(0)?,
                     GateCode {
@@ -191,6 +271,7 @@ pub fn active_gate_codes_all(db: &Db) -> Result<Vec<(String, GateCode)>, AppErro
                         ends_at: r.get(6)?,
                         controller_ends_at: r.get(7)?,
                         unifi_visitor_id: r.get(8)?,
+                        schedule: parse_schedule_json(schedule_raw),
                         disabled_at: r.get(9)?,
                     },
                 ))
@@ -212,16 +293,21 @@ fn save_gate_code_row(
     ends_at: Option<&str>,
     controller_ends_at: &str,
     unifi_visitor_id: &str,
+    schedule: Option<&CodeSchedule>,
     legacy_visitor_ids: &[&str],
 ) -> Result<String, AppError> {
     let id = Uuid::new_v4().to_string();
     let now = now_iso();
+    let schedule_json = schedule
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| AppError::Internal(format!("Could not encode schedule: {e}")))?;
     db.tx::<_, AppError, _>(|tx| {
         tx.execute(
             "INSERT INTO gate_codes (
                id, household_id, kind, label, pin, starts_at, ends_at,
-               controller_ends_at, unifi_visitor_id, disabled_at, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?10)",
+               controller_ends_at, unifi_visitor_id, schedule_json, disabled_at, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, ?11)",
             rusqlite::params![
                 id,
                 household_id,
@@ -232,6 +318,7 @@ fn save_gate_code_row(
                 ends_at,
                 controller_ends_at,
                 unifi_visitor_id,
+                schedule_json,
                 now,
             ],
         )?;
@@ -275,12 +362,23 @@ pub struct CreateGateCodeInput<'a> {
     pub pin: Option<String>,
     pub starts_at: DateTime<Utc>,
     pub ends_at: Option<DateTime<Utc>>,
+    pub schedule: Option<CodeSchedule>,
 }
 
 pub async fn create_gate_code(
     state: &AppState,
     input: CreateGateCodeInput<'_>,
 ) -> Result<GateCode, AppError> {
+    let schedule = match input.schedule {
+        Some(s) => s.validate_and_normalize()?,
+        None => None,
+    };
+    if input.kind == GateCodeKind::Home && schedule.is_some() {
+        return Err(AppError::BadRequest(
+            "The house code always works any time.".to_string(),
+        ));
+    }
+
     let controller_end = match (input.kind, input.ends_at) {
         (GateCodeKind::Temporary, Some(e)) => e,
         _ => DateTime::parse_from_rfc3339(ONGOING_CONTROLLER_END)
@@ -318,6 +416,7 @@ pub async fn create_gate_code(
         label: input.label.to_string(),
         starts_at: input.starts_at,
         ends_at: controller_end,
+        schedule: schedule.clone(),
     };
 
     let (_, id) = state
@@ -333,6 +432,7 @@ pub async fn create_gate_code(
                 ends_opt,
                 &ctrl_end_iso,
                 visitor_id,
+                schedule.as_ref(),
                 &[],
             )
         })
@@ -464,6 +564,7 @@ pub async fn adopt_visitor_as_gate_code(
         label: label.to_string(),
         starts_at,
         ends_at,
+        schedule: None,
     };
 
     let (_, code_id) = state
@@ -479,6 +580,7 @@ pub async fn adopt_visitor_as_gate_code(
                 None,
                 &ends_iso,
                 new_visitor_id,
+                None,
                 &[old_visitor_id],
             )
         })

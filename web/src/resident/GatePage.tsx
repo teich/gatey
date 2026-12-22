@@ -6,7 +6,7 @@ import type { PartyModeResponse } from "../api/generated/PartyModeResponse";
 import { useAuth } from "../auth/AuthContext";
 import { dateFromTimeInput, endOfDay, timeInputValue } from "../lib/datetime";
 import { BottomBar, Choice, Field, Note, PillButton, Sheet, Wordmark } from "../ui/kit";
-import { classifyTemp, clock } from "./format";
+import { clock, isCodeCurrent } from "./format";
 import { useResident } from "./ResidentLayout";
 
 type Camera = "person" | "road";
@@ -172,7 +172,7 @@ export function GatePage() {
   }
 
   const homeCode = codes.find((c) => c.kind === "home" && !c.disabledAt);
-  const activeGuests = codes.filter((c) => c.kind === "temporary" && classifyTemp(c, now) === "active").length;
+  const activeOtherCodes = codes.filter((c) => c.kind !== "home" && isCodeCurrent(c, now)).length;
 
   const notClosed = gateState === "open" || gateState === "opening";
   const heldOpen = notClosed && party?.state === "active";
@@ -249,8 +249,8 @@ export function GatePage() {
           </Link>
         )}
         <Link to="/codes" className={rowClass}>
-          <span>Guest codes</span>
-          <RowValue>{activeGuests} active</RowValue>
+          <span>Other codes</span>
+          <RowValue>{activeOtherCodes} active</RowValue>
         </Link>
         <button type="button" onClick={openPartySheet} className={rowClass}>
           <span>Party mode</span>

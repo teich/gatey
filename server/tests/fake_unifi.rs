@@ -27,6 +27,7 @@ pub struct FakeVisitor {
     pub start_time: i64,
     pub end_time: i64,
     pub pin: Option<String>,
+    pub week_schedule: Option<Value>,
 }
 
 #[derive(Default)]
@@ -345,6 +346,7 @@ async fn create_visitor(
         start_time: body.get("start_time").and_then(|v| v.as_i64()).unwrap_or(0),
         end_time: body.get("end_time").and_then(|v| v.as_i64()).unwrap_or(0),
         pin: None,
+        week_schedule: body.get("week_schedule").cloned(),
     });
     ok(json!({ "id": id }))
 }

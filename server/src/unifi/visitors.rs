@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use ts_rs::TS;
 
+use crate::domain::gate_codes::{CodeSchedule, Weekday};
 use crate::error::AppError;
 
 use super::{encode_path_segment, timestamp_to_iso, UnifiClient};
@@ -64,6 +65,7 @@ pub struct GateCodeVisitorInput {
     pub label: String,
     pub starts_at: DateTime<Utc>,
     pub ends_at: DateTime<Utc>,
+    pub schedule: Option<CodeSchedule>,
 }
 
 fn visitor_path(visitor_id: &str) -> String {
@@ -80,6 +82,32 @@ fn all_day_schedule() -> Value {
         "thursday": slot,
         "friday": slot,
         "saturday": slot,
+    })
+}
+
+pub fn week_schedule_for(schedule: Option<&CodeSchedule>) -> Value {
+    let Some(sched) = schedule else {
+        return all_day_schedule();
+    };
+    let slot = json!([{
+        "start_time": format!("{}:00", sched.start_time),
+        "end_time": format!("{}:00", sched.end_time),
+    }]);
+    let day_val = |day: Weekday| {
+        if sched.days.contains(&day) {
+            slot.clone()
+        } else {
+            json!([])
+        }
+    };
+    json!({
+        "sunday": day_val(Weekday::Sun),
+        "monday": day_val(Weekday::Mon),
+        "tuesday": day_val(Weekday::Tue),
+        "wednesday": day_val(Weekday::Wed),
+        "thursday": day_val(Weekday::Thu),
+        "friday": day_val(Weekday::Fri),
+        "saturday": day_val(Weekday::Sat),
     })
 }
 
@@ -149,7 +177,7 @@ impl UnifiClient {
                     "start_time": input.starts_at.timestamp(),
                     "end_time": input.ends_at.timestamp(),
                     "visit_reason": "Others",
-                    "week_schedule": all_day_schedule(),
+                    "week_schedule": week_schedule_for(input.schedule.as_ref()),
                     "resources": [{ "id": door.id, "type": "door" }],
                 })),
             )

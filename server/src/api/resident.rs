@@ -19,7 +19,7 @@ use crate::domain::audit::{record_audit_event, AuditInput};
 use crate::domain::events::GateyEvent;
 use crate::domain::gate_codes::{
     change_gate_code, create_gate_code, find_gate_code, list_gate_codes, parse_pin,
-    retire_gate_code, CreateGateCodeInput, GateCode, GateCodeKind,
+    retire_gate_code, CodeSchedule, CreateGateCodeInput, GateCode, GateCodeKind,
 };
 use crate::domain::party_mode::{
     end_party_mode, get_party_mode, schedule_party_mode, PartyModeView, SchedulePartyInput,
@@ -55,10 +55,13 @@ pub struct GateCodesResponse {
 #[ts(export, export_to = "../../web/src/api/generated/")]
 pub struct CreateGateCodeRequest {
     pub label: String,
-    pub kind: GateCodeKind,
+    #[serde(default)]
+    pub kind: Option<GateCodeKind>,
     pub pin: Option<String>,
     pub starts_at: Option<String>,
     pub ends_at: Option<String>,
+    #[serde(default)]
+    pub schedule: Option<CodeSchedule>,
 }
 
 #[derive(Debug, Deserialize, TS)]
@@ -273,11 +276,18 @@ pub async fn create_code(
     let label: String = body.label.trim().chars().take(80).collect();
     if label.is_empty() {
         return Err(AppError::BadRequest(
-            "Choose a name and type for this code.".to_string(),
+            "Enter a name for this code.".to_string(),
         ));
     }
+    let kind = body.kind.unwrap_or_else(|| {
+        if body.ends_at.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            GateCodeKind::Temporary
+        } else {
+            GateCodeKind::Ongoing
+        }
+    });
     let pin = parse_pin(body.pin.as_deref())?;
-    if pin.is_none() && body.kind != GateCodeKind::Temporary {
+    if pin.is_none() && kind == GateCodeKind::Home {
         return Err(AppError::BadRequest(
             "Choose a 4 to 6 digit gate code.".to_string(),
         ));
@@ -288,7 +298,7 @@ pub async fn create_code(
             .map_err(|_| AppError::BadRequest("Choose a valid start time.".to_string()))?,
         None => Utc::now(),
     };
-    let ends_at = if body.kind == GateCodeKind::Temporary {
+    let ends_at = if kind == GateCodeKind::Temporary {
         let s = body
             .ends_at
             .as_deref()
@@ -308,10 +318,11 @@ pub async fn create_code(
             household_id: &resident.household_id,
             household_name: &resident.household_name,
             label: &label,
-            kind: body.kind,
+            kind,
             pin,
             starts_at,
             ends_at,
+            schedule: body.schedule,
         },
     )
     .await

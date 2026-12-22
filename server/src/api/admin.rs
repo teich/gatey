@@ -337,6 +337,7 @@ pub async fn create_household_gate_code(
             pin,
             starts_at: Utc::now(),
             ends_at: None,
+            schedule: None,
         },
     )
     .await

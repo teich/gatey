@@ -410,6 +410,7 @@ async fn visitor_migration_rolls_back_and_restores_old_pin_on_unifi_failure() {
         start_time: 1_700_000_000,
         end_time: 1_900_000_000,
         pin: Some("7788".into()),
+        week_schedule: None,
     });
     fake.state.lock().unwrap().fail_next_visitor_pin_assign = true;
 
@@ -558,4 +559,178 @@ async fn lossless_v1_migration_preserves_better_auth_scrypt_and_shortcuts() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn shared_codes_support_weekly_schedules_auto_pin_and_validation() {
+    let (app, state, fake) = make_app().await;
+    let home = create_household(&state.db, "Valley House", Some("valley")).unwrap();
+    create_local_user(
+        &state.db,
+        "Oren",
+        "oren",
+        None,
+        "password123",
+        "resident",
+        Some(&home.id),
+    )
+    .unwrap();
+    let cookie = sign_in(&app, "oren", "password123").await;
+
+    // 1. Ongoing code with weekday schedule and auto-generated PIN (kind omitted -> inferred ongoing)
+    let (st, created, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/gate-codes",
+        Some(&cookie),
+        None,
+        Some(ORIGIN),
+        Some(json!({
+            "label": "Gardeners",
+            "schedule": {
+                "days": ["fri", "mon", "tue", "wed", "thu", "mon"],
+                "startTime": "08:00",
+                "endTime": "17:00"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(created["code"]["kind"], "ongoing");
+    assert_eq!(created["code"]["endsAt"], Value::Null);
+    assert_eq!(
+        created["code"]["schedule"],
+        json!({
+            "days": ["mon", "tue", "wed", "thu", "fri"],
+            "startTime": "08:00",
+            "endTime": "17:00"
+        })
+    );
+    let gardeners_id = created["code"]["id"].as_str().unwrap().to_string();
+
+    // Verify UniFi received all 7 days with [] on weekends and 08:00:00-17:00:00 on weekdays
+    {
+        let visitors = &fake.state.lock().unwrap().visitors;
+        let v = visitors.last().unwrap();
+        let ws = v.week_schedule.as_ref().expect("week_schedule sent to UniFi");
+        assert_eq!(ws["sunday"], json!([]));
+        assert_eq!(ws["saturday"], json!([]));
+        assert_eq!(
+            ws["monday"],
+            json!([{ "start_time": "08:00:00", "end_time": "17:00:00" }])
+        );
+        assert_eq!(
+            ws["friday"],
+            json!([{ "start_time": "08:00:00", "end_time": "17:00:00" }])
+        );
+    }
+
+    // Reload via GET /api/gate-codes and confirm schedule round-trips intact
+    let (st, listed, _) =
+        req_json(&app, Method::GET, "/api/gate-codes", Some(&cookie), None, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let item = listed["codes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == gardeners_id)
+        .unwrap();
+    assert_eq!(item["schedule"]["startTime"], "08:00");
+    assert_eq!(item["schedule"]["endTime"], "17:00");
+
+    // 2. Expiring code with schedule AND custom PIN (kind omitted -> inferred temporary)
+    let ends = (Utc::now() + Duration::days(7)).to_rfc3339();
+    let (st, temp, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/gate-codes",
+        Some(&cookie),
+        None,
+        Some(ORIGIN),
+        Some(json!({
+            "label": "Roofers",
+            "pin": "6420",
+            "endsAt": ends,
+            "schedule": {
+                "days": ["mon", "wed", "fri"],
+                "startTime": "07:30",
+                "endTime": "16:00"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(temp["code"]["kind"], "temporary");
+    assert_eq!(temp["code"]["pin"], "6420");
+    assert!(temp["code"]["endsAt"].as_str().is_some());
+
+    // 3. All 7 days 00:00-23:59 normalizes to null ("Any time")
+    let (st, anytime, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/gate-codes",
+        Some(&cookie),
+        None,
+        Some(ORIGIN),
+        Some(json!({
+            "label": "Delivery",
+            "schedule": {
+                "days": ["sun", "mon", "tue", "wed", "thu", "fri", "sat"],
+                "startTime": "00:00",
+                "endTime": "23:59"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(anytime["code"]["schedule"], Value::Null);
+
+    // 4. Invalid schedules rejected cleanly (400)
+    let (st, _, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/gate-codes",
+        Some(&cookie),
+        None,
+        Some(ORIGIN),
+        Some(json!({
+            "label": "Bad Hours",
+            "schedule": { "days": ["mon"], "startTime": "17:00", "endTime": "08:00" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let (st, _, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/gate-codes",
+        Some(&cookie),
+        None,
+        Some(ORIGIN),
+        Some(json!({
+            "label": "No Days",
+            "schedule": { "days": [], "startTime": "08:00", "endTime": "17:00" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // 5. Home code cannot have a schedule
+    let (st, _, _) = req_json(
+        &app,
+        Method::POST,
+        "/api/gate-codes",
+        Some(&cookie),
+        None,
+        Some(ORIGIN),
+        Some(json!({
+            "label": "House",
+            "kind": "home",
+            "pin": "8326",
+            "schedule": { "days": ["mon"], "startTime": "08:00", "endTime": "17:00" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
 }
