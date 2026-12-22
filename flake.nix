@@ -149,19 +149,19 @@
               wants = [ "network-online.target" ];
               wantedBy = [ "multi-user.target" ];
               path = [ pkgs.ffmpeg ];
+              environment = {
+                GATEY_BIND_ADDR = cfg.bindAddress;
+                GATEY_PORT = toString cfg.port;
+                GATEY_DB_PATH = cfg.databasePath;
+                GATEY_SITE_NAME = cfg.siteName;
+                GATEY_TIME_ZONE = cfg.timeZone;
+                RUST_LOG = "info";
+              };
               serviceConfig = {
                 User = "gatey";
                 Group = "gatey";
                 WorkingDirectory = "/var/lib/gatey";
                 EnvironmentFile = cfg.environmentFile;
-                Environment = [
-                  "GATEY_BIND_ADDR=${cfg.bindAddress}"
-                  "GATEY_PORT=${toString cfg.port}"
-                  "GATEY_DB_PATH=${cfg.databasePath}"
-                  "GATEY_SITE_NAME=${cfg.siteName}"
-                  "GATEY_TIME_ZONE=${cfg.timeZone}"
-                  "RUST_LOG=info"
-                ];
                 ExecStart = "${lib.getExe cfg.package} serve";
                 StateDirectory = "gatey";
                 StateDirectoryMode = "0700";

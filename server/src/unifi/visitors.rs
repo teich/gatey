@@ -16,9 +16,20 @@ struct UnifiVisitor {
     status: Option<String>,
     start_time: Option<i64>,
     end_time: Option<i64>,
-    pin_code: Option<String>,
+    pin_code: Option<Value>,
     schedule: Option<Value>,
     resources: Option<Vec<VisitorResource>>,
+}
+
+fn has_pin_value(val: Option<&Value>) -> bool {
+    match val {
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Object(map)) => map
+            .get("token")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty()),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -312,7 +323,7 @@ impl UnifiClient {
                     status: v.status.unwrap_or_else(|| "UNKNOWN".to_string()),
                     starts_at: timestamp_to_iso(v.start_time),
                     ends_at: timestamp_to_iso(v.end_time),
-                    has_pin: v.pin_code.is_some_and(|p| !p.is_empty()),
+                    has_pin: has_pin_value(v.pin_code.as_ref()),
                     recurring: v.schedule.is_some(),
                     resources,
                 });

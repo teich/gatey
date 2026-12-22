@@ -15,14 +15,20 @@ struct UnifiUser {
     full_name: Option<String>,
     alias: Option<String>,
     status: Option<String>,
-    pin_code: Option<PinCodeObj>,
+    pin_code: Option<Value>,
     access_policies: Option<Vec<PolicyRef>>,
     nfc_cards: Option<Vec<Value>>,
 }
 
-#[derive(Debug, Deserialize)]
-struct PinCodeObj {
-    token: Option<String>,
+fn has_pin_value(val: Option<&Value>) -> bool {
+    match val {
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Object(map)) => map
+            .get("token")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty()),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,10 +106,7 @@ impl UnifiClient {
                     id: u.id,
                     name,
                     status: u.status.unwrap_or_else(|| "UNKNOWN".to_string()),
-                    has_pin: u
-                        .pin_code
-                        .and_then(|p| p.token)
-                        .is_some_and(|t| !t.is_empty()),
+                    has_pin: has_pin_value(u.pin_code.as_ref()),
                     policy_names,
                     has_nfc_card: u.nfc_cards.is_some_and(|c| !c.is_empty()),
                 });

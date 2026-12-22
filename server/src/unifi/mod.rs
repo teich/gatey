@@ -98,13 +98,19 @@ impl UnifiClient {
         })?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        let envelope: ApiEnvelope<T> = serde_json::from_str(&text).unwrap_or(ApiEnvelope {
-            code: None,
-            data: None,
-            msg: None,
-            message: None,
-            pagination: None,
-        });
+        let envelope: ApiEnvelope<T> = match serde_json::from_str(&text) {
+            Ok(env) => env,
+            Err(err) => {
+                tracing::warn!(path = %path, status = %status, error = %err, "Failed to decode UniFi JSON envelope");
+                ApiEnvelope {
+                    code: None,
+                    data: None,
+                    msg: Some(format!("Failed to parse UniFi response ({status}): {err}")),
+                    message: None,
+                    pagination: None,
+                }
+            }
+        };
 
         let code_ok = envelope
             .code
